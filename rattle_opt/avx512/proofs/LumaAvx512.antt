@@ -1,0 +1,288 @@
+-- SPDX-License-Identifier: MIT
+-- Machine-checked proof that the AVX-512 `vpermi2d` + `vaddps` machine code of
+-- `luma_frame_avx512` meets its exact 0-ULP IEEE-754 contract.
+
+from RattleGenerated.Prelude use ThisTarget
+mod LumaAvx512 {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, float32, passed, shared_slice, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Operands use width32
+from RattleAssembly.Proofs.Filling use IsFilled, fills, unfilled
+from RattleAssembly.Proofs.Floats use result-number
+from RattleAssembly.Proofs.Lanes use lane-joined
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, lane, r8, rax, rdi, rdx, rsi, size32
+from RattleIeee.Arithmetic use add
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Float use Float, binary32, canonical_nan, fin, inf, is_nan, nan
+from RattleIeee.Round use odd, round, units
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits, to_bits-lt
+from RattleSep.Proofs.Ieee.Fits use add-fits
+use Rattle.gba_eval_avx512.crate.assembly as assembly
+from Rattle.gba_eval_avx512.specs use
+    IsNonNeg, ValidLumaLuts, at_f32, at_u32, b5_of, blocks, g5_of, luma_lut_val, r5_of
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Closure of `IsNonNeg` under `add binary32`, and `IsNonNeg → is_nan ≡ false`.
+pub nonneg_not_nan : (x : Float) → IsNonNeg x → is_nan x ≡ false
+nonneg_not_nan (fin false _ _) _ = refl
+nonneg_not_nan (inf false) _ = refl
+nonneg_not_nan (nan _ _ _) h = elim h [ ]
+nonneg_not_nan (inf true) h = elim h [ ]
+nonneg_not_nan (fin true _ _) h = elim h [ ]
+
+odd_nonneg : (d q k l : ℕ) → IsNonNeg (odd d false q k l)
+odd_nonneg _ zero _ _ = tt
+odd_nonneg _ (suc _) _ _ = tt
+
+units_nonneg : (q k : ℕ) → IsNonNeg (units binary32 false q k)
+units_nonneg q k = grind_qf only (odd_nonneg _ q k _)
+
+round_nonneg : (num den : ℕ) → IsNonNeg (round binary32 false num den)
+round_nonneg _ _ = units_nonneg _ _
+
+pub add_nonneg : (x y : Float) → IsNonNeg x → IsNonNeg y → IsNonNeg (add binary32 x y)
+add_nonneg (fin false _ _) (fin false _ _) _ _ = grind only round_nonneg
+add_nonneg (fin false _ _) (inf false) _ _ = tt
+add_nonneg (inf false) (fin false _ _) _ _ = tt
+add_nonneg (inf false) (inf false) _ _ = tt
+add_nonneg (nan _ _ _) _ h _ = elim h [ ]
+add_nonneg (inf true) _ h _ = elim h [ ]
+add_nonneg (fin true _ _) _ h _ = elim h [ ]
+add_nonneg (inf false) (nan _ _ _) _ h = elim h [ ]
+add_nonneg (inf false) (inf true) _ h = elim h [ ]
+add_nonneg (inf false) (fin true _ _) _ h = elim h [ ]
+add_nonneg (fin false _ _) (nan _ _ _) _ h = elim h [ ]
+add_nonneg (fin false _ _) (inf true) _ h = elim h [ ]
+add_nonneg (fin false _ _) (fin true _ _) _ h = elim h [ ]
+
+-- Float list tabulation mirroring `RattleAssembly.Proofs.Filling.tabulated`.
+tab_f32 : ℕ → (ℕ → Float) → List Float
+tab_f32 zero _ = []
+tab_f32 (suc count) f = f 0 ∷ tab_f32 count λ i. f (suc i)
+
+length-tab_f32 : (count : ℕ) (f : ℕ → Float) → length (tab_f32 count f) ≡ count
+unfolding tab_f32
+length-tab_f32 zero _ = refl
+length-tab_f32 (suc count) f = omega (length-tab_f32 count λ i. f (suc i))
+
+get_or-tab_f32 :
+    (count : ℕ) (f : ℕ → Float) (i : ℕ) → i < count → get_or (tab_f32 count f) i canonical_nan ≡ f i
+unfolding tab_f32
+get_or-tab_f32 zero _ i is_in = absurd omega
+get_or-tab_f32 (suc _) _ zero _ = refl
+get_or-tab_f32 (suc count) f (suc i) is_in = get_or-tab_f32 count (λ j. f (suc j)) i omega
+
+is_tab_f32 : (count : ℕ) (f : ℕ → Float) (all : List Float)
+    → length all ≡ count
+    → ((i : ℕ) → i < count → get_or all i canonical_nan ≡ f i)
+    → all ≡ tab_f32 count f
+unfolding tab_f32
+is_tab_f32 zero _ [] _ _ = refl
+is_tab_f32 zero _ (_ ∷ _) has_len _ = absurd omega
+is_tab_f32 (suc _) _ [] has_len _ = absurd omega
+is_tab_f32 (suc count) f (first ∷ rest) has_len each =
+    let later = is_tab_f32 count (λ i. f (suc i)) rest omega λ i is_in. each (suc i) omega in
+    let head = each 0 omega in λ i. head i ∷ later i
+
+mod _ (dst : List Float) (src : List ℕ) (luts : List Float) where
+  abbrev pub wanted : ℕ → Float
+  wanted i = luma_lut_val luts (at_u32 src i)
+
+  abbrev pub wanted_bits : ℕ → ℕ
+  wanted_bits i = to_bits binary32 (wanted i)
+
+  abbrev pub arguments : List Argument
+  arguments = [ unique_slice float32 dst, shared_slice (unsigned size32) src, shared_slice float32 luts ]
+
+  abbrev call : List Passed
+  call = passed arguments (tab_f32 (length dst) wanted, tt)
+
+  record Progress (entry : Entry) (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rdx ≡ entry.general rdx)
+        × (s.general rsi ≡ length dst)
+        × (s.general rax ≡ i)
+        × (i ≤ length dst)
+        × (i % 16 ≡ 0)
+    lut_r0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 10) ≡ to_bits binary32 (at_f32 luts (0 + k))
+    lut_r1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 11) ≡ to_bits binary32 (at_f32 luts (0 + 16 + k))
+    lut_g0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 12) ≡ to_bits binary32 (at_f32 luts (32 + k))
+    lut_g1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 13) ≡ to_bits binary32 (at_f32 luts (32 + 16 + k))
+    lut_b0 : (k : ℕ) → k < 16 → lane size32 k (s.vector 14) ≡ to_bits binary32 (at_f32 luts (64 + k))
+    lut_b1 : (k : ℕ) → k < 16 → lane size32 k (s.vector 15) ≡ to_bits binary32 (at_f32 luts (64 + 16 + k))
+    has_src : (j : ℕ) → c 1 j ≡ at_u32 src j
+    filled : IsFilled i (λ j. to_bits binary32 (at_f32 dst j)) wanted_bits (c 0)
+
+  mod _ (valid : AreValid arguments) (entry : Entry)
+      (same_len : length dst ≡ length src)
+      (mul16 : length dst % 16 ≡ 0)
+      (has_luts : 96 ≤ length luts)
+      (luts_ok : ValidLumaLuts luts)
+      (bounds :
+          (entry.general rdi + 4 * length dst < 2 ^ 64)
+          × (entry.general rdx + 4 * length src < 2 ^ 64)
+          × (entry.general r8 + 4 * length luts < 2 ^ 64)) where
+    abbrev this : Job
+    this = job (assembly.luma_frame_avx512-body {𝓁}).code call none entry
+
+    lut_pair : (base idx v_lo v_hi : ℕ)
+        → idx < 32
+        → ((k : ℕ) → k < 16 → lane size32 k v_lo ≡ to_bits binary32 (at_f32 luts (base + k)))
+        → ((k : ℕ) → k < 16 → lane size32 k v_hi ≡ to_bits binary32 (at_f32 luts (base + 16 + k)))
+        → RattleAssembly.Wide.lane_of_two size32 idx v_lo v_hi ≡ to_bits binary32 (at_f32 luts (base + idx))
+    lut_pair base idx v_lo v_hi idx_lt h_lo h_hi =
+        grind_qf only (h_lo idx, h_hi (idx - 16), idx_lt)
+
+    lane_step : (px v_r0 v_r1 v_g0 v_g1 v_b0 v_b1 : ℕ)
+        → px < 2 ^ 32
+        → ((k : ℕ) → k < 16 → lane size32 k v_r0 ≡ to_bits binary32 (at_f32 luts (0 + k)))
+        → ((k : ℕ) → k < 16 → lane size32 k v_r1 ≡ to_bits binary32 (at_f32 luts (0 + 16 + k)))
+        → ((k : ℕ) → k < 16 → lane size32 k v_g0 ≡ to_bits binary32 (at_f32 luts (32 + k)))
+        → ((k : ℕ) → k < 16 → lane size32 k v_g1 ≡ to_bits binary32 (at_f32 luts (32 + 16 + k)))
+        → ((k : ℕ) → k < 16 → lane size32 k v_b0 ≡ to_bits binary32 (at_f32 luts (64 + k)))
+        → ((k : ℕ) → k < 16 → lane size32 k v_b1 ≡ to_bits binary32 (at_f32 luts (64 + 16 + k)))
+        → let r5 = px % 2 ^ 32 / 8 % 2 ^ 32 % 32 in
+          let g5 = px % 2 ^ 32 / 2048 % 2 ^ 32 % 32 in
+          let b5 = px % 2 ^ 32 / 524288 % 2 ^ 32 % 32 in
+          let br = RattleAssembly.Wide.lane_of_two size32 r5 v_r0 v_r1 % 2 ^ 32 in
+          let bg = RattleAssembly.Wide.lane_of_two size32 g5 v_g0 v_g1 % 2 ^ 32 in
+          let bb = RattleAssembly.Wide.lane_of_two size32 b5 v_b0 v_b1 % 2 ^ 32 in
+          let s1 = RattleAssembly.Floats.result width32 (br ∷ bg ∷ [])
+              (add binary32 (RattleAssembly.Floats.value width32 br) (RattleAssembly.Floats.value width32 bg)) % 2 ^ 32 in
+          let s2 = RattleAssembly.Floats.result width32 (s1 ∷ bb ∷ [])
+              (add binary32 (RattleAssembly.Floats.value width32 s1) (RattleAssembly.Floats.value width32 bb)) % 2 ^ 32 in
+          s2 ≡ to_bits binary32 (luma_lut_val luts px)
+    lane_step px v_r0 v_r1 v_g0 v_g1 v_b0 v_b1 px_lt hr0 hr1 hg0 hg1 hb0 hb1 =
+        let r5 = px / 8 % 32 in
+        let g5 = px / 2048 % 32 in
+        let b5 = px / 524288 % 32 in
+        let hr5 : px % 2 ^ 32 / 8 % 2 ^ 32 % 32 ≡ r5 = omega in
+        let hg5 : px % 2 ^ 32 / 2048 % 2 ^ 32 % 32 ≡ g5 = omega in
+        let hb5 : px % 2 ^ 32 / 524288 % 2 ^ 32 % 32 ≡ b5 = omega in
+        let vr = at_f32 luts r5 in
+        let vg = at_f32 luts (32 + g5) in
+        let vb = at_f32 luts (64 + b5) in
+        let nn_r = luts_ok r5 omega in
+        let nn_g = luts_ok (32 + g5) omega in
+        let nn_b = luts_ok (64 + b5) omega in
+        let nn_rg = add_nonneg vr vg nn_r nn_g in
+        let nn_rgb = add_nonneg (add binary32 vr vg) vb nn_rg nn_b in
+        let z0 : 0 + r5 ≡ r5 = omega in
+        let er0 = lut_pair 0 r5 v_r0 v_r1 omega hr0 hr1 in
+        let er = rw z0 at er0 in
+        let eg = lut_pair 32 g5 v_g0 v_g1 omega hg0 hg1 in
+        let eb = lut_pair 64 b5 v_b0 v_b1 omega hb0 hb1 in
+        let mr : to_bits binary32 vr % 2 ^ 32 ≡ to_bits binary32 vr = mod-eq_of_lt (valid.1.1.0.1 r5 omega).0 in
+        let mg : to_bits binary32 vg % 2 ^ 32 ≡ to_bits binary32 vg = mod-eq_of_lt (valid.1.1.0.1 (32 + g5) omega).0 in
+        let mb : to_bits binary32 vb % 2 ^ 32 ≡ to_bits binary32 vb = mod-eq_of_lt (valid.1.1.0.1 (64 + b5) omega).0 in
+        let vr_eq : of_bits binary32 (to_bits binary32 vr) ≡ vr = (valid.1.1.0.1 r5 omega).1 in
+        let vg_eq : of_bits binary32 (to_bits binary32 vg) ≡ vg = (valid.1.1.0.1 (32 + g5) omega).1 in
+        let vb_eq : of_bits binary32 (to_bits binary32 vb) ≡ vb = (valid.1.1.0.1 (64 + b5) omega).1 in
+        let f1 = add-fits binary32 vr vg in
+        let f2 = add-fits binary32 (add binary32 vr vg) vb in
+        let s1_eq = result-number width32 (to_bits binary32 vr ∷ to_bits binary32 vg ∷ []) (add binary32 vr vg) (nonneg_not_nan _ nn_rg) in
+        let m1 : to_bits binary32 (add binary32 vr vg) % 2 ^ 32 ≡ to_bits binary32 (add binary32 vr vg) = mod-eq_of_lt (to_bits-lt binary32 _ f1) in
+        let s1_ob = of_bits-to_bits binary32 (add binary32 vr vg) f1 in
+        let s2_eq = result-number width32 (to_bits binary32 (add binary32 vr vg) ∷ to_bits binary32 vb ∷ []) (add binary32 (add binary32 vr vg) vb) (nonneg_not_nan _ nn_rgb) in
+        let m2 : to_bits binary32 (add binary32 (add binary32 vr vg) vb) % 2 ^ 32 ≡ to_bits binary32 (add binary32 (add binary32 vr vg) vb) = mod-eq_of_lt (to_bits-lt binary32 _ f2) in
+        rw (hr5, hg5, hb5, er, eg, eb, mr, mg, mb, vr_eq, vg_eq, vb_eq, s1_eq, m1, s1_ob, s2_eq, m2)
+
+    by_blocks : (left i : ℕ) (s : Registers) (c : Contents)
+        → length dst < i + left
+        → Progress entry i s c
+        → From this blocks s c
+    by_blocks zero i s c is_enough now = absurd (omega now.registers)
+    by_blocks (suc left) i s c is_enough now =
+        let registers = now.registers in
+        run
+          (λ is_done.
+            let past : length dst < i + 16 = grind_qf in
+            let done_eq : i ≡ length dst = omega in
+            run (now.kept, tt,
+              (λ j is_in.
+                now.filled.below j omega
+                ∙ sym (ap (to_bits binary32) (get_or-tab_f32 (length dst) wanted j is_in)),
+               tt)),
+           λ has_more.
+            let fits : i + 16 ≤ length dst = grind_qf in
+            within 1 i omega (
+              within 0 i omega (
+                by_blocks left (i + 16) _ _ omega (record {
+                  kept = now.kept;
+                  registers = omega;
+                  lut_r0 = now.lut_r0;
+                  lut_r1 = now.lut_r1;
+                  lut_g0 = now.lut_g0;
+                  lut_g1 = now.lut_g1;
+                  lut_b0 = now.lut_b0;
+                  lut_b1 = now.lut_b1;
+                  has_src = now.has_src;
+                  filled = fills now.filled λ k is_in.
+                    let px_lt : at_u32 src (i + k) < 2 ^ 32 = valid.1.0.1 (i + k) omega in
+                    let step = lane_step (at_u32 src (i + k))
+                        (s.vector 10) (s.vector 11) (s.vector 12) (s.vector 13) (s.vector 14) (s.vector 15)
+                        px_lt now.lut_r0 now.lut_r1 now.lut_g0 now.lut_g1 now.lut_b0 now.lut_b1 in
+                    simp (lane-joined, now.has_src (i + k)) step;
+                }))))
+
+  pub implements :
+      AreValid arguments
+      → (length dst ≡ length src)
+        × (length dst % 16 ≡ 0)
+        × (96 ≤ length luts)
+        × ValidLumaLuts luts
+      → Implements (assembly.luma_frame_avx512-body {𝓁}) arguments none
+          λ _ left.
+            (length left.0 ≡ length dst)
+            × ((i : ℕ) → i < length src → at_f32 left.0 i ≡ wanted i)
+  implements valid req =
+    let (same_len, mul16, has_luts, luts_ok) = req in
+    record {
+      result = tt;
+      left = (tab_f32 (length dst) wanted, tt);
+      is_valid =
+        (tt, ((length-tab_f32 _ _,
+          λ i is_in.
+            let eq = get_or-tab_f32 (length dst) wanted i is_in in
+            let px = at_u32 src i in
+            let fits = add-fits binary32
+                (add binary32 (at_f32 luts (r5_of px)) (at_f32 luts (32 + g5_of px)))
+                (at_f32 luts (64 + b5_of px)) in
+            rw eq (to_bits-lt binary32 _ fits, of_bits-to_bits binary32 _ fits)), tt));
+      is_allowed = (length-tab_f32 _ _, λ i is_in. get_or-tab_f32 (length dst) wanted i omega);
+      is_only = λ _ others fit allowed.
+        let same = is_tab_f32 _ wanted others.0 fit.1.0.0 λ i is_in. allowed.1 i omega in
+        (refl, λ i. (same i, tt));
+      computes = begin omega λ entry known.
+        let passes = known.passes in
+        within 2 0 omega (
+          within 2 16 omega (
+            within 2 32 omega (
+              within 2 48 omega (
+                within 2 64 omega (
+                  within 2 80 omega (
+                    by_blocks valid entry same_len mul16 has_luts luts_ok omega
+                      (suc (length dst)) 0 _ _ omega (record {
+                        kept = refl;
+                        registers = omega;
+                        lut_r0 = λ k is_in. simp lane-joined (mod-eq_of_lt (valid.1.1.0.1 (0 + k) omega).0);
+                        lut_r1 = λ k is_in. simp lane-joined (mod-eq_of_lt (valid.1.1.0.1 (16 + k) omega).0);
+                        lut_g0 = λ k is_in. simp lane-joined (mod-eq_of_lt (valid.1.1.0.1 (32 + k) omega).0);
+                        lut_g1 = λ k is_in. simp lane-joined (mod-eq_of_lt (valid.1.1.0.1 (48 + k) omega).0);
+                        lut_b0 = λ k is_in. simp lane-joined (mod-eq_of_lt (valid.1.1.0.1 (64 + k) omega).0);
+                        lut_b1 = λ k is_in. simp lane-joined (mod-eq_of_lt (valid.1.1.0.1 (80 + k) omega).0);
+                        has_src = λ _. refl;
+                        filled = unfilled;
+                      })))))));
+    }

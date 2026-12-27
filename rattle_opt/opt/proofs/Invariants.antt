@@ -6,8 +6,8 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌�
 from RattleGenerated.Prelude use length, ◌≡◌
 from Rattle.gba_eval_opt.crate.given use
     gmsd_opt-given, gmsd_row_opt-given, l1_diff_opt-given, luma_mae_opt-given, luma_row_opt-given,
-    mel_energies_opt-given, prewitt_row_opt-given, ssim_floored_opt-given,
-    stereo_left_rms_window_opt-given, verify_luma_luts-given
+    mel_energies_opt-given, prewitt_row_opt-given, ssim_and_mae_fused_opt-given,
+    ssim_floored_opt-given, stereo_left_rms_window_opt-given, verify_luma_luts-given
 
 abbrev pub luma_row_opt {𝓁} : luma_row_opt-given {𝓁, _}
 luma_row_opt = record {
@@ -20,14 +20,72 @@ luma_row_opt = record {
 
 abbrev pub ssim_floored_opt {𝓁} : ssim_floored_opt-given {𝓁, _}
 ssim_floored_opt = record {
-    loop-by = λ now. now.by ≤ 16;
+    loop-by = λ now.
+        (now.by ≤ 16)
+        × (length now.r_t ≡ 240)
+        × (length now.c_t ≡ 240)
+        × (length now.s_r ≡ 24)
+        × (length now.s_c ≡ 24)
+        × (length now.ss_r ≡ 24)
+        × (length now.ss_c ≡ 24)
+        × (length now.sxy ≡ 24);
     loop-by-measure = λ now. 16 - now.by;
-    loop-bx = λ now. now.bx ≤ 24;
-    loop-bx-measure = λ now. 24 - now.bx;
-    loop-dy = λ now. now.dy ≤ 10;
+    loop-dy = λ now.
+        (now.dy ≤ 10)
+        × (length now.r_t ≡ 240)
+        × (length now.c_t ≡ 240);
     loop-dy-measure = λ now. 10 - now.dy;
+    loop-bx_fill = λ now.
+        (now.bx_fill ≤ 24)
+        × (length now.r_t ≡ 240)
+        × (length now.c_t ≡ 240);
+    loop-bx_fill-measure = λ now. 24 - now.bx_fill;
+    loop-dx_fill = λ now.
+        (now.dx_fill ≤ 10)
+        × (length now.r_t ≡ 240)
+        × (length now.c_t ≡ 240);
+    loop-dx_fill-measure = λ now. 10 - now.dx_fill;
     loop-dx = λ now. now.dx ≤ 10;
     loop-dx-measure = λ now. 10 - now.dx;
+    loop-bx = λ now. now.bx ≤ 24;
+    loop-bx-measure = λ now. 24 - now.bx;
+}
+
+abbrev pub ssim_and_mae_fused_opt {𝓁} : ssim_and_mae_fused_opt-given {𝓁, _}
+ssim_and_mae_fused_opt = record {
+    loop-by = λ now.
+        (now.by ≤ 16)
+        × (now.raw_diff ≤ now.by * 2400)
+        × (length now.r_t ≡ 240)
+        × (length now.c_t ≡ 240)
+        × (length now.s_r ≡ 24)
+        × (length now.s_c ≡ 24)
+        × (length now.ss_r ≡ 24)
+        × (length now.ss_c ≡ 24)
+        × (length now.sxy ≡ 24);
+    loop-by-measure = λ now. 16 - now.by;
+    loop-dy = λ now.
+        (now.dy ≤ 10)
+        × (now.raw_diff ≤ now.by * 2400 + now.dy * 240)
+        × (length now.r_t ≡ 240)
+        × (length now.c_t ≡ 240);
+    loop-dy-measure = λ now. 10 - now.dy;
+    loop-bx_fill = λ now.
+        (now.bx_fill ≤ 24)
+        × (now.raw_diff ≤ now.by * 2400 + now.dy * 240 + now.bx_fill * 10)
+        × (length now.r_t ≡ 240)
+        × (length now.c_t ≡ 240);
+    loop-bx_fill-measure = λ now. 24 - now.bx_fill;
+    loop-dx_fill = λ now.
+        (now.dx_fill ≤ 10)
+        × (now.raw_diff ≤ now.by * 2400 + now.dy * 240 + now.bx_fill * 10 + now.dx_fill)
+        × (length now.r_t ≡ 240)
+        × (length now.c_t ≡ 240);
+    loop-dx_fill-measure = λ now. 10 - now.dx_fill;
+    loop-dx = λ now. now.dx ≤ 10;
+    loop-dx-measure = λ now. 10 - now.dx;
+    loop-bx = λ now. now.bx ≤ 24;
+    loop-bx-measure = λ now. 24 - now.bx;
 }
 
 abbrev pub luma_mae_opt {𝓁} : luma_mae_opt-given {𝓁, _}

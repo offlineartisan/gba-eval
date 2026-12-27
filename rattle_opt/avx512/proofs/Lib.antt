@@ -1,0 +1,100 @@
+-- SPDX-License-Identifier: MIT
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod LumaAvx512
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.gba_eval_avx512.crate.assembly as assembly
+from Rattle.gba_eval_avx512.crate.contracts use LUMA_96-value
+use Rattle.gba_eval_avx512.crate.needs as needs
+from Rattle.gba_eval_avx512.crate.proofs.LumaAvx512 use add_nonneg, nonneg_not_nan
+from Rattle.gba_eval_avx512.specs use IsNonNeg, ValidLumaLuts, at_f32, at_u32
+from RattleIeee.Arithmetic use add
+from RattleIeee.Float use Float, binary32, canonical_nan, canonicalize, fin, inf, is_nan, nan
+from native.List use get_elem?-eq-get_or, get_or-set-ne, get_or-set_same, length, length-set
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+back : (x y : Float) → canonicalize x ≡ y → is_nan y ≡ false → x ≡ y
+back (nan _ _ _) y same number =
+    let clash : true ≡ false = ap is_nan same ∙ number in absurd (cc only clash)
+back (inf _) _ same _ = same
+back (fin _ _ _) _ same _ = same
+
+-- Boolean reflection for `IsNonNeg` over a 96-element LUT: reduces `ValidLumaLuts LUMA_96-value` to `refl`.
+is_nonneg_b : Float → Bool
+is_nonneg_b (fin false _ _) = true
+is_nonneg_b (inf false) = true
+is_nonneg_b _ = false
+
+nonneg_of_b : (x : Float) → is_nonneg_b x ≡ true → IsNonNeg x
+unfolding is_nonneg_b
+nonneg_of_b (fin false _ _) _ = tt
+nonneg_of_b (inf false) _ = tt
+nonneg_of_b (fin true _ _) clash = absurd (cc only clash)
+nonneg_of_b (inf true) clash = absurd (cc only clash)
+nonneg_of_b (nan _ _ _) clash = absurd (cc only clash)
+
+all_nonneg_b : ℕ → List Float → Bool
+all_nonneg_b zero _ = true
+all_nonneg_b (suc _) [] = false
+all_nonneg_b (suc n) (x ∷ xs) = is_nonneg_b x && all_nonneg_b n xs
+
+all_nonneg_of_b : (n : ℕ) (ys : List Float) → all_nonneg_b n ys ≡ true → (j : ℕ) → j < n → IsNonNeg (at_f32 ys j)
+unfolding all_nonneg_b
+all_nonneg_of_b zero _ _ j j_lt = absurd omega
+all_nonneg_of_b (suc _) [] clash _ _ = absurd (cc only clash)
+all_nonneg_of_b (suc _) (y ∷ ys) ok zero _ = nonneg_of_b y (grind_qf only ok)
+all_nonneg_of_b (suc n) (y ∷ ys) ok (suc j) j_lt = all_nonneg_of_b n ys (grind_qf only ok) j omega
+
+luma96_valid {𝓁} : ValidLumaLuts (LUMA_96-value {𝓁})
+unfolding all_nonneg_b is_nonneg_b
+luma96_valid = all_nonneg_of_b 96 (LUMA_96-value {𝓁}) refl
+
+pub luma_frame_avx512-asm-by_hand {𝓁} : assembly.luma_frame_avx512 {𝓁}
+luma_frame_avx512-asm-by_hand _ dst src luts valid req =
+    LumaAvx512.implements {𝓁} dst.old src.now luts.now valid req
+
+pub luma_frame_avx512-loop-i-preserved {𝓁} : needs.luma_frame_avx512-loop-i-preserved-goal {𝓁}
+luma_frame_avx512-loop-i-preserved known =
+    let (le, len_eq, prev) = known.loop-i.invariant in
+    let px = at_u32 known.args.src.now known.loop-i.i in
+    let r5 = px / 8 % 32 in
+    let g5 = px / 2048 % 32 in
+    let b5 = px / 524288 % 32 in
+    let nn_r = known.requires.3 r5 omega in
+    let nn_g = known.requires.3 (32 + g5) omega in
+    let nn_b = known.requires.3 (64 + b5) omega in
+    let nn_rg = add_nonneg {𝓁} _ _ nn_r nn_g in
+    let nn_rgb = add_nonneg {𝓁} _ _ nn_rg nn_b in
+    let eq_src : known.element-src.value ≡ px =
+        grind (known.element-src.is, get_elem?-eq-get_or {A = ℕ} known.args.src.now 0 {n = known.loop-i.i} omega) in
+    let eq_vr : known.element-luts.value ≡ at_f32 known.args.luts.now r5 =
+        grind (eq_src, known.element-luts.is, get_elem?-eq-get_or {A = Float} known.args.luts.now canonical_nan {n = r5} omega) in
+    let eq_vg : known.element-luts-2.value ≡ at_f32 known.args.luts.now (32 + g5) =
+        grind (eq_src, known.element-luts-2.is, get_elem?-eq-get_or {A = Float} known.args.luts.now canonical_nan {n = 32 + g5} omega) in
+    let eq_vb : known.element-luts-3.value ≡ at_f32 known.args.luts.now (64 + b5) =
+        grind (eq_src, known.element-luts-3.is, get_elem?-eq-get_or {A = Float} known.args.luts.now canonical_nan {n = 64 + b5} omega) in
+    let eq_s1 : known.add32.result ≡ add binary32 (at_f32 known.args.luts.now r5) (at_f32 known.args.luts.now (32 + g5)) =
+        back _ _ (known.add32.ensures.value ∙ (λ i. add binary32 (eq_vr i) (eq_vg i))) (nonneg_not_nan {𝓁} _ nn_rg) in
+    let eq_s2 : known.add32-dst.result ≡ add binary32 (add binary32 (at_f32 known.args.luts.now r5) (at_f32 known.args.luts.now (32 + g5))) (at_f32 known.args.luts.now (64 + b5)) =
+        back _ _ (known.add32-dst.ensures.value ∙ (λ i. add binary32 (eq_s1 i) (eq_vb i))) (nonneg_not_nan {𝓁} _ nn_rgb) in
+    (omega, rw (length-set known.loop-i.dst known.loop-i.i known.add32-dst.result) len_eq, λ j is_in.
+        grind (get_or-set-ne, get_or-set_same, eq_s2, prev j))
+
+pub luma_frame_avx512-returns {𝓁} : needs.luma_frame_avx512-returns-goal {𝓁}
+luma_frame_avx512-returns known =
+    (rw known.end-dst known.loop-i.invariant.1,
+     λ i is_in. rw known.end-dst (known.loop-i.invariant.2 i omega))
+
+pub main-luma_frame_avx512-requires {𝓁} : needs.main-luma_frame_avx512-requires-goal {𝓁}
+main-luma_frame_avx512-requires known = (omega, omega, omega, luma96_valid {𝓁})
+
+pub main-luma_frame_avx512-2-requires {𝓁} : needs.main-luma_frame_avx512-2-requires-goal {𝓁}
+main-luma_frame_avx512-2-requires known = (omega, omega, omega, luma96_valid {𝓁})
+
+pub main-luma_frame_avx512-3-requires {𝓁} : needs.main-luma_frame_avx512-3-requires-goal {𝓁}
+main-luma_frame_avx512-3-requires known = (omega, omega, omega, luma96_valid {𝓁})

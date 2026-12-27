@@ -171,6 +171,22 @@ pub extern "C" fn gba_eval_rattle_luma_mae_opt(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_ssim_and_mae_fused_opt(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+    out_metrics: &mut [f32],
+) -> usize
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+        × (2 ≤ length out_metrics.old)
+    }
+    ensures { length out_metrics.new ≡ length out_metrics.old }
+{
+    gba_eval_opt::ssim_and_mae_fused_opt(ref_fb, cand_fb, out_metrics)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gba_eval_rattle_gmsd_opt(
     ref_fb: &[u32],
     cand_fb: &[u32],

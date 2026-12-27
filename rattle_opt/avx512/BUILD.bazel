@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "gba_eval_avx512",
+    o3 = True,
+    processor = "x86-64-v4+vbmi2+vnni+vpopcntdq",
+    whole_program = True,
+    deps = [
+        "@rattle//library/std",
+        "@rattle_dsp_proofs//dsp_core",
+    ],
+)

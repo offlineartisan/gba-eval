@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+#![targets("x86_64-linux")]
+
+//! Proved AVX-512 `asm fn` verdict binary (`processor = "x86-64-v4+vbmi2+vnni+vpopcntdq"`,
+//! `0` axioms) implementing 16-wide in-register `vpermi2d` + `vaddps` BT.601 luma conversion
+//! at the Ryzen 9 7900X3D hardware floor.
+
+use dsp_core::add32;
+
+ghost { from Rattle.gba_eval_avx512.specs use blocks, finish };
+ghost {
+    from RattleAssembly.Mnemonics use
+        at, cmp, imm, indexed, ja, jmp, label, lea, machine_code, mov, r10, r8, rax, rdi, rdx, ret,
+        rsi, vaddps, vmovdqu32, vmovups, vpermi2d, vpsrld, vzeroupper, zmm0, zmm1, zmm10, zmm11,
+        zmm12, zmm13, zmm14, zmm15, zmm2, zmm3
+};
+
+/// 16-wide AVX-512 BT.601 luma conversion using in-register 32-entry LUTs (`vpermi2d` + `vaddps`).
+/// Proved bit-for-bit identical (`0 ULP`) to the scalar reference body with zero axioms.
+#[total]
+asm fn luma_frame_avx512(dst: &mut [f32], src: &[u32], luts: &[f32])
+    requires {
+        (length dst.old ≡ length src.now)
+        × (length dst.old % 16 ≡ 0)
+        × (96 ≤ length luts.now)
+        × specs.ValidLumaLuts luts.now
+    }
+    ensures {
+        (length dst.new ≡ length dst.old)
+        × specs.HasLumaFrame src.now luts.now dst.new
+    }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" {
+        machine_code [
+            -- dst = (rdi, rsi), src = (rdx, rcx), luts = (r8, r9) [96 f32 = 384 B]
+            vmovups zmm10 (at r8 0),
+            vmovups zmm11 (at r8 64),
+            vmovups zmm12 (at r8 128),
+            vmovups zmm13 (at r8 192),
+            vmovups zmm14 (at r8 256),
+            vmovups zmm15 (at r8 320),
+            mov rax (imm 0),
+            label blocks,
+            lea r10 (at rax 16),
+            cmp r10 rsi,
+            ja finish,
+            vmovdqu32 zmm0 (indexed rdx rax 4 0),
+            vpsrld zmm1 zmm0 3,
+            vpermi2d zmm1 zmm10 zmm11,
+            vpsrld zmm2 zmm0 11,
+            vpermi2d zmm2 zmm12 zmm13,
+            vpsrld zmm3 zmm0 19,
+            vpermi2d zmm3 zmm14 zmm15,
+            vaddps zmm1 zmm1 zmm2,
+            vaddps zmm1 zmm1 zmm3,
+            vmovups (indexed rdi rax 4 0) zmm1,
+            mov rax r10,
+            jmp blocks,
+            label finish,
+            vzeroupper,
+            ret
+        ]
+    }
+{
+    let len = dst.len();
+    let mut i: usize = 0;
+    while i < len {
+        let px = src[i];
+        let r5 = ((px / 8) % 32) as usize;
+        let g5 = ((px / 2048) % 32) as usize;
+        let b5 = ((px / 524288) % 32) as usize;
+        let vr = luts[r5];
+        let vg = luts[32 + g5];
+        let vb = luts[64 + b5];
+        dst[i] = add32(add32(vr, vg), vb);
+        i += 1;
+    }
+}
+
+/// Precomputed 96-entry LUT `[LUMA_R (0..32), LUMA_G (32..64), LUMA_B (64..96)]` (`0 ULP`).
+const LUMA_96: [f32; 96] = [
+    // LUMA_R: 0.299 * expand5(c)
+    0.0_f32, 2.3919999599456787_f32, 4.783999919891357_f32, 7.175999641418457_f32,
+    9.866999626159668_f32, 12.258999824523926_f32, 14.651000022888184_f32, 17.042999267578125_f32,
+    19.733999252319336_f32, 22.125999450683594_f32, 24.51799964904785_f32, 26.90999984741211_f32,
+    29.60099983215332_f32, 31.993000030517578_f32, 34.3849983215332_f32, 36.777000427246094_f32,
+    39.46799850463867_f32, 41.86000061035156_f32, 44.25199890136719_f32, 46.64400100708008_f32,
+    49.334999084472656_f32, 51.72699737548828_f32, 54.11899948120117_f32, 56.5109977722168_f32,
+    59.20199966430664_f32, 61.593997955322266_f32, 63.986000061035156_f32, 66.37799835205078_f32,
+    69.06900024414062_f32, 71.46099853515625_f32, 73.85299682617188_f32, 76.2449951171875_f32,
+    // LUMA_G: 0.587 * expand5(c)
+    0.0_f32, 4.696000099182129_f32, 9.392000198364258_f32, 14.088000297546387_f32,
+    19.371000289916992_f32, 24.067001342773438_f32, 28.76300048828125_f32, 33.45899963378906_f32,
+    38.742000579833984_f32, 43.4379997253418_f32, 48.134002685546875_f32, 52.83000183105469_f32,
+    58.11300277709961_f32, 62.80900192260742_f32, 67.5050048828125_f32, 72.20100402832031_f32,
+    77.48400115966797_f32, 82.18000030517578_f32, 86.8759994506836_f32, 91.5719985961914_f32,
+    96.8550033569336_f32, 101.5510025024414_f32, 106.24700164794922_f32, 110.94300079345703_f32,
+    116.22600555419922_f32, 120.92200469970703_f32, 125.61800384521484_f32, 130.31399536132812_f32,
+    135.5970001220703_f32, 140.29299926757812_f32, 144.98899841308594_f32, 149.68499755859375_f32,
+    // LUMA_B: 0.114 * expand5(c)
+    0.0_f32, 0.9120000004768372_f32, 1.8240000009536743_f32, 2.7360000610351562_f32,
+    3.76200008392334_f32, 4.673999786376953_f32, 5.585999965667725_f32, 6.498000144958496_f32,
+    7.52400016784668_f32, 8.435999870300293_f32, 9.347999572753906_f32, 10.260000228881836_f32,
+    11.28600025177002_f32, 12.197999954223633_f32, 13.109999656677246_f32, 14.022000312805176_f32,
+    15.04800033569336_f32, 15.960000038146973_f32, 16.871999740600586_f32, 17.784000396728516_f32,
+    18.809999465942383_f32, 19.722000122070312_f32, 20.634000778198242_f32, 21.54599952697754_f32,
+    22.57200050354004_f32, 23.483999252319336_f32, 24.395999908447266_f32, 25.308000564575195_f32,
+    26.333999633789062_f32, 27.246000289916992_f32, 28.158000946044922_f32, 29.06999969482422_f32,
+];
+
+#[unconfined]
+fn main() {
+    let mut src: [u32; 38400] = [0; 38400];
+    let mut dst: [f32; 38400] = [0.0; 38400];
+    let mut i: usize = 0;
+    while i < 38400 {
+        let r = ((i * 7) & 0xFF) as u32;
+        let g = ((i * 13) & 0xFF) as u32;
+        let b = ((i * 29) & 0xFF) as u32;
+        let a = ((i * 53) & 0xFF) as u32;
+        src[i] = (a << 24) | (b << 16) | (g << 8) | r;
+        i += 1;
+    }
+
+    // Verify 0-ULP parity on all 38,400 pixels against scalar BT.601 formula
+    luma_frame_avx512(&mut dst, &src, &LUMA_96);
+    let mut j: usize = 0;
+    while j < 38400 {
+        let px = src[j];
+        let r5 = (px >> 3) & 31;
+        let g5 = (px >> 11) & 31;
+        let b5 = (px >> 19) & 31;
+        let r = ((r5 << 3) | (r5 >> 2)) as f32;
+        let g = ((g5 << 3) | (g5 >> 2)) as f32;
+        let b = ((b5 << 3) | (b5 >> 2)) as f32;
+        let expected = add32(add32(0.299_f32 * r, 0.587_f32 * g), 0.114_f32 * b);
+        if dst[j].to_bits() != expected.to_bits() {
+            println!("MISMATCH at {}", j);
+            return;
+        }
+        j += 1;
+    }
+
+    // Benchmark 1,200 frames (= 600 frame pairs = 184.32 MB)
+    let mut warm: usize = 0;
+    while warm < 100 {
+        luma_frame_avx512(&mut dst, &src, &LUMA_96);
+        warm += 1;
+    }
+    let t0 = std::time::Instant::now();
+    let mut f: usize = 0;
+    let mut sink: u32 = 0;
+    while f < 1200 {
+        luma_frame_avx512(&mut dst, &src, &LUMA_96);
+        sink = sink.wrapping_add(dst[f & 255].to_bits());
+        f += 1;
+    }
+    let elapsed_ns = t0.elapsed().as_nanos();
+    println!("RATTLE_AVX512_PARITY_PASS pixels=38400 0_ULP=true");
+    println!("luma_frame_avx512_1200f_ns = {} (sink={})", elapsed_ns, sink);
+}

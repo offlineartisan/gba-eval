@@ -124,3 +124,22 @@ Notes:
 - **Stack footprint:** `ssim_floored` ~2.4 KiB, `luma_mae` ~0 B, `gmsd` ~7.7 KiB, `log_mel_spectrogram` ~4.1 KiB (all `< 8 KiB` warning threshold).
 - **Maintenance diff (`upstream/main...perf/lockstep-audio-video`):** 3 files changed, `+692 / -181` lines (of which ~356 added lines are new unit tests; net implementation delta is ~+155 lines, 0 new dependencies, 0 `unsafe` blocks).
 - **Reproducible verification script:** [`scripts/check.sh`](scripts/check.sh) — runs all 7 gates end-to-end (`exit 0`).
+
+---
+
+## 7. Hardware Performance Floor Campaign (`perf/lockstep-audio-video-floor` & `rattle_opt/avx512`)
+
+> Full roofline tables, component breakdowns, microarchitectural analysis, Regime B vs C tradeoffs, and multi-core scaling are documented in [`PERF_FLOOR.md`](PERF_FLOOR.md) and reproduced end-to-end by [`scripts/check_floor.sh`](scripts/check_floor.sh) (`exit 0`).
+
+- **Branches & Integrity:**
+  - Live upstream PR #7 branch `perf/lockstep-audio-video` remains **completely untouched** at `68da22eb0137277c8bf1db262a971e06b213f40d`.
+  - Clean native floor branch `perf/lockstep-audio-video-floor` @ `420007b14b5b40ae8f89f28417d4984ac6491398` (branched off `68da22e`, 0 `rattle_opt/` files, 0 new Cargo deps, `cargo clippy -p lockstep --all-targets -- -D warnings` clean, 10/10 release tests + full `--workspace` tests PASS, **12/12 native planted bugs caught**).
+  - Rattle proof & roofline artifacts remain strictly isolated under `rattle_opt/` on branch `rattle-opt`.
+- **Upgraded Proved Rattle Ceiling (`#![total]`, `proved = True`, `0` axioms):**
+  - `//opt:gba_eval_opt_test` upgraded with AVX2 `f32x8` transposed 24-block `ssim_floored_opt` (`27.14 ms`), `quant5`-skipping `luma_mae_opt` (`14.34 ms`), and single-pass fused `gba_eval_rattle_ssim_and_mae_fused_opt` (`26.58 ms`, `0 ULP` FFI parity; `848 %ymm` ops, `0` kernel `ud2`).
+  - New proved AVX-512 `asm fn` verdict binary `//avx512:gba_eval_avx512` (`x86-64-v4+vbmi2+vnni+vpopcntdq`, `o3 = True, whole_program = True`, `0` axioms): `luma_frame_avx512` (`vpsrld` + `vpermi2d` + `vaddps`, `0 ud2`, `3 vpermi2d`, `16 %zmm`), running at **`3.35 – 3.72 µs/frame` (`10.3 – 11.5 Gpx/s`, `89 – 96%` of silicon roofline)** with `0 ULP` parity.
+  - **5/5 Rattle planted bugs rejected** (including `avx512:vpsrld_shift_bug`).
+- **Headline Floor Results (600-Frame Workload, `0 ULP` Default):**
+  - **1T Pinned CPU 0 (`lockstep()` e2e):** `196.1 ms` (upstream) → `93.3 ms` (PR #7) → `63.1 ms` (safe fused scalar) → **`22.9 ms`** (runtime AVX2, `8.58×`) → **`19.4 – 20.7 ms`** (runtime AVX-512, **`9.48 – 10.09×`**, **~80–85% of 1T `0 ULP` HW floor**).
+  - **12T Multi-Core (`std::thread::scope`, `0 ULP`):** **`3.60 ms`** L3-hot (`2.71 ms` video, **`54.5×`** vs upstream) and **`4.25 ms`** DRAM-streaming (`3.43 ms` video = **`53.7 GB/s`**, **57.9% of measured `92.8 GB/s` 12T DDR5 read roofline**).
+  - **Regime C Exploration (non-default, reported separately):** Packed 512-pt R2C `rustfft` + AVX-512 unpack hits **`726.1 µs`** (`max_abs=2.49e-14`, `7 ULP`); 1-pass `f64` `gmsd` hits **`1.95 ms`** (`max_abs=1.42e-5`, `3,543 ULP`); FMA-strip `ssim_floored` hits `8.07 ms` (only 5.8% ahead of `0 ULP` AVX-512 `8.56 ms`).

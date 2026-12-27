@@ -45,6 +45,12 @@ extern "C" {
         cand_ptr: *const u32, cand_len: usize,
     ) -> f32;
 
+    fn gba_eval_rattle_ssim_and_mae_fused_opt(
+        ref_ptr: *const u32, ref_len: usize,
+        cand_ptr: *const u32, cand_len: usize,
+        out_metrics_ptr: *mut f32, out_metrics_len: usize,
+    ) -> usize;
+
     fn gba_eval_rattle_gmsd_base(
         ref_ptr: *const u32, ref_len: usize,
         cand_ptr: *const u32, cand_len: usize,
@@ -430,6 +436,17 @@ fn check_ffi_parity() {
         };
         assert_eq!(m_rs.to_bits(), m_base.to_bits(), "mae base mismatch on {name}: {m_rs} vs {m_base}");
         assert_eq!(m_rs.to_bits(), m_opt.to_bits(), "mae opt mismatch on {name}: {m_rs} vs {m_opt}");
+
+        let mut fused_out = [0.0f32; 2];
+        let fused_diff = unsafe {
+            gba_eval_rattle_ssim_and_mae_fused_opt(
+                a.as_ptr(), a.len(), b.as_ptr(), b.len(),
+                fused_out.as_mut_ptr(), fused_out.len(),
+            )
+        };
+        assert_eq!(s_rs.to_bits(), fused_out[0].to_bits(), "fused ssim mismatch on {name}");
+        assert_eq!(m_rs.to_bits(), fused_out[1].to_bits(), "fused mae mismatch on {name}");
+        assert_eq!(lockstep::diff_frame(a, b), fused_diff, "fused diff mismatch on {name}");
 
         let g_rs = gmsd(a, b);
         let g_base = unsafe {
@@ -821,7 +838,23 @@ fn bench_arm(arm: &str, rounds: usize) {
                 let dt = t0.elapsed().as_secs_f64() * 1e6;
                 sink += spec[0][0];
                 if r >= warmup { t_logmel.push(dt); }
-                if r >= warmup { t_audio_e2e.push(0.0); }
+                let t0 = Instant::now();
+                let mut acc = 0.0f64;
+                let mut fused_out = [0.0f32; 2];
+                for f in 0..600 {
+                    let idx = f % n_video_frames;
+                    let df = unsafe {
+                        gba_eval_rattle_ssim_and_mae_fused_opt(
+                            ref_frames[idx].as_ptr(), GBA_PIXELS,
+                            cand_frames[idx].as_ptr(), GBA_PIXELS,
+                            fused_out.as_mut_ptr(), 2,
+                        )
+                    };
+                    acc += fused_out[0] as f64 + fused_out[1] as f64 + (df as f64) * 1e-6;
+                }
+                let dt = t0.elapsed().as_secs_f64() * 1e6;
+                sink += acc;
+                if r >= warmup { t_audio_e2e.push(dt); }
             }
             "rattle-opt" => {
                 let mut gms_buf = vec![0.0f32; GBA_PIXELS];
@@ -877,7 +910,23 @@ fn bench_arm(arm: &str, rounds: usize) {
                 let dt = t0.elapsed().as_secs_f64() * 1e6;
                 sink += spec[0][0];
                 if r >= warmup { t_logmel.push(dt); }
-                if r >= warmup { t_audio_e2e.push(0.0); }
+                let t0 = Instant::now();
+                let mut acc = 0.0f64;
+                let mut fused_out = [0.0f32; 2];
+                for f in 0..600 {
+                    let idx = f % n_video_frames;
+                    let df = unsafe {
+                        gba_eval_rattle_ssim_and_mae_fused_opt(
+                            ref_frames[idx].as_ptr(), GBA_PIXELS,
+                            cand_frames[idx].as_ptr(), GBA_PIXELS,
+                            fused_out.as_mut_ptr(), 2,
+                        )
+                    };
+                    acc += fused_out[0] as f64 + fused_out[1] as f64 + (df as f64) * 1e-6;
+                }
+                let dt = t0.elapsed().as_secs_f64() * 1e6;
+                sink += acc;
+                if r >= warmup { t_audio_e2e.push(dt); }
             }
             _ => {
                 eprintln!("unknown arm: {arm}");
@@ -894,6 +943,8 @@ fn bench_arm(arm: &str, rounds: usize) {
     if arm == "rust" {
         println!("  audio_e2e_600f_us      = {:.1}", median_us(&mut t_audio_e2e));
         println!("  lockstep_e2e_600f_us   = {:.1}", median_us(&mut t_lockstep));
+    } else if arm == "rattle-opt" {
+        println!("  fused_ssim_mae_600f_us = {:.1}", median_us(&mut t_audio_e2e));
     }
 }
 

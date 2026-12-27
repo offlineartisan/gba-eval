@@ -37,6 +37,14 @@ float gba_eval_rattle_luma_mae_opt(
     const uint32_t *ref_ptr, size_t ref_len,
     const uint32_t *cand_ptr, size_t cand_len);
 
+/* Single-pass fused ssim_floored + luma_mae + diff_frame (0 ULP).
+ * Writes [ssim_defect, luma_mae] into out_metrics[0..2] (requires out_metrics_len >= 2)
+ * and returns 5-bit differing pixel count. */
+size_t gba_eval_rattle_ssim_and_mae_fused_opt(
+    const uint32_t *ref_ptr, size_t ref_len,
+    const uint32_t *cand_ptr, size_t cand_len,
+    float *out_metrics_ptr, size_t out_metrics_len);
+
 float gba_eval_rattle_gmsd_base(
     const uint32_t *ref_ptr, size_t ref_len,
     const uint32_t *cand_ptr, size_t cand_len,

@@ -1,0 +1,53 @@
+-- SPDX-License-Identifier: MIT
+-- Exact IEEE-754 binary32 BT.601 LUT-luma spec for the proved AVX-512 `asm fn`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from RattleIeee.Arithmetic use add
+from RattleIeee.Float use Float, binary32, canonical_nan, fin, inf
+from native.List use get_or, length
+from std.Bool use false
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub at_u32 : List ℕ → ℕ → ℕ
+at_u32 all i = get_or all i 0
+
+abbrev pub at_f32 : List Float → ℕ → Float
+at_f32 all i = get_or all i canonical_nan
+
+abbrev pub r5_of : ℕ → ℕ
+r5_of px = px / 8 % 32
+
+abbrev pub g5_of : ℕ → ℕ
+g5_of px = px / 2048 % 32
+
+abbrev pub b5_of : ℕ → ℕ
+b5_of px = px / 524288 % 32
+
+abbrev pub luma_lut_val : List Float → ℕ → Float
+luma_lut_val luts px =
+    let vr = at_f32 luts (r5_of px) in
+    let vg = at_f32 luts (32 + g5_of px) in
+    let vb = at_f32 luts (64 + b5_of px) in
+    add binary32 (add binary32 vr vg) vb
+
+-- Non-negative non-NaN IEEE-754 float (`fin false _ _` or `inf false`).
+-- Closed under `add binary32`, so any sum of non-negative LUT entries is never NaN.
+abbrev pub IsNonNeg : Float → Type 0
+IsNonNeg (fin false _ _) = Unit
+IsNonNeg (inf false) = Unit
+IsNonNeg _ = ⊥
+
+abbrev pub ValidLumaLuts : List Float → Type 0
+ValidLumaLuts luts = (k : ℕ) → k < 96 → IsNonNeg (at_f32 luts k)
+
+abbrev pub HasLumaFrame : List ℕ → List Float → List Float → Type 0
+HasLumaFrame src luts dst =
+    (i : ℕ) → i < length src → at_f32 dst i ≡ luma_lut_val luts (at_u32 src i)
+
+-- Assembly labels for `luma_frame_avx512`
+abbrev pub blocks : ℕ
+blocks = 0
+
+abbrev pub finish : ℕ
+finish = 1

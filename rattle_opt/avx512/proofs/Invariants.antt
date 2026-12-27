@@ -1,0 +1,25 @@
+-- SPDX-License-Identifier: MIT
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use length, ◌≡◌
+from Rattle.gba_eval_avx512.crate.given use luma_frame_avx512-given, main-given
+from Rattle.gba_eval_avx512.specs use at_f32, at_u32, luma_lut_val
+
+abbrev pub luma_frame_avx512 {𝓁} : luma_frame_avx512-given {𝓁, _}
+luma_frame_avx512 = record {
+    loop-i = λ now.
+        (now.i ≤ length now.args.dst.old)
+        × (length now.dst.old ≡ length now.args.dst.old)
+        × ((j : ℕ) → j < now.i → at_f32 now.dst.old j ≡ luma_lut_val now.args.luts.now (at_u32 now.args.src.now j));
+    loop-i-measure = λ now. length now.args.dst - now.i;
+}
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record {
+    loop-i = λ now. (now.i ≤ 38400) × (length now.src ≡ 38400) × (length now.dst ≡ 38400);
+    loop-j = λ now. now.j ≤ 38400;
+    loop-warm = λ now. (now.warm ≤ 100) × (length now.dst ≡ 38400);
+    loop-f = λ now. (now.f ≤ 1200) × (length now.dst ≡ 38400);
+}
