@@ -14,7 +14,7 @@ use lockstep::audio::{
     LOGMEL_F_MIN, LOGMEL_N_MEL,
 };
 use lockstep::video::{gmsd, luma_mae, ref_in_motion, ssim_floored};
-use lockstep::{GBA_H, GBA_PIXELS, GBA_W};
+use lockstep::{lockstep, InputReplay, Reference, GBA_H, GBA_PIXELS, GBA_W};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use sha2::{Digest, Sha256};
 
@@ -644,6 +644,28 @@ fn median_us(times: &mut [f64]) -> f64 {
     if n % 2 == 1 { times[n / 2] } else { 0.5 * (times[n / 2 - 1] + times[n / 2]) }
 }
 
+struct PrebakedRef {
+    frames: Vec<Box<[u32; GBA_PIXELS]>>,
+    audio_per_frame: Vec<Vec<i16>>,
+    cursor: usize,
+}
+
+impl Reference for PrebakedRef {
+    fn name(&self) -> &str { "prebaked" }
+    fn run_frame(&mut self) {
+        self.cursor += 1;
+    }
+    fn set_keys(&mut self, _keys: u16) {}
+    fn framebuffer(&self) -> &[u32; GBA_PIXELS] {
+        let idx = self.cursor.saturating_sub(1) % self.frames.len();
+        &self.frames[idx]
+    }
+    fn drain_audio(&mut self) -> Vec<i16> {
+        let idx = self.cursor.saturating_sub(1) % self.audio_per_frame.len();
+        self.audio_per_frame[idx].clone()
+    }
+}
+
 fn bench_arm(arm: &str, rounds: usize) {
     let n_video_frames = 60usize;
     let ref_frames: Vec<Box<[u32; GBA_PIXELS]>> =
@@ -652,6 +674,10 @@ fn bench_arm(arm: &str, rounds: usize) {
         (0..n_video_frames).map(|i| make_scene_frame(i as u32, 1)).collect();
     let ref_audio_600 = make_chiptune_audio(600, 32768, 0);
     let cand_audio_600 = make_chiptune_audio(600, 32768, 1);
+    let pairs_per_frame = 32768usize / 60;
+    let ref_audio_chunks: Vec<Vec<i16>> = ref_audio_600.chunks(pairs_per_frame * 2).map(|c| c.to_vec()).collect();
+    let cand_audio_chunks: Vec<Vec<i16>> = cand_audio_600.chunks(pairs_per_frame * 2).map(|c| c.to_vec()).collect();
+    let replay = InputReplay::new();
 
     let warmup = 3;
     let mut t_ssim = Vec::with_capacity(rounds);
@@ -659,6 +685,7 @@ fn bench_arm(arm: &str, rounds: usize) {
     let mut t_gmsd = Vec::with_capacity(rounds);
     let mut t_logmel = Vec::with_capacity(rounds);
     let mut t_audio_e2e = Vec::with_capacity(rounds);
+    let mut t_lockstep = Vec::with_capacity(rounds);
     let mut sink = 0.0f64;
 
     let ctx = LogMelContext::new(32768);
@@ -711,6 +738,22 @@ fn bench_arm(arm: &str, rounds: usize) {
                 let dt = t0.elapsed().as_secs_f64() * 1e6;
                 sink += sc.map_or(0.0, |s| s.mean);
                 if r >= warmup { t_audio_e2e.push(dt); }
+
+                let mut r_mock = PrebakedRef {
+                    frames: ref_frames.clone(),
+                    audio_per_frame: ref_audio_chunks.clone(),
+                    cursor: 0,
+                };
+                let mut c_mock = PrebakedRef {
+                    frames: cand_frames.clone(),
+                    audio_per_frame: cand_audio_chunks.clone(),
+                    cursor: 0,
+                };
+                let t0 = Instant::now();
+                let out = lockstep(&mut r_mock, &mut c_mock, 600, &replay, None);
+                let dt = t0.elapsed().as_secs_f64() * 1e6;
+                sink += out.result.video_score() + out.result.audio_score.unwrap_or(0.0);
+                if r >= warmup { t_lockstep.push(dt); }
             }
             "rattle-base" => {
                 let mut r_buf = vec![0.0f32; GBA_PIXELS];
@@ -850,6 +893,7 @@ fn bench_arm(arm: &str, rounds: usize) {
     println!("  log_mel_spec_600f_us   = {:.1}", median_us(&mut t_logmel));
     if arm == "rust" {
         println!("  audio_e2e_600f_us      = {:.1}", median_us(&mut t_audio_e2e));
+        println!("  lockstep_e2e_600f_us   = {:.1}", median_us(&mut t_lockstep));
     }
 }
 
