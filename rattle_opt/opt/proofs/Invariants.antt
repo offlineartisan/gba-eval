@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: MIT
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use length, ◌≡◌
+from Rattle.gba_eval_opt.crate.given use
+    gmsd_opt-given, gmsd_row_opt-given, l1_diff_opt-given, luma_mae_opt-given, luma_row_opt-given,
+    mel_energies_opt-given, prewitt_row_opt-given, ssim_floored_opt-given,
+    stereo_left_rms_window_opt-given, verify_luma_luts-given
+
+abbrev pub luma_row_opt {𝓁} : luma_row_opt-given {𝓁, _}
+luma_row_opt = record {
+    loop-x = λ now.
+        (now.x ≤ 240)
+        × (now.x % 4 ≡ 0)
+        × (length now.out_row.old ≡ length now.args.out_row.old);
+    loop-x-measure = λ now. 240 - now.x;
+}
+
+abbrev pub ssim_floored_opt {𝓁} : ssim_floored_opt-given {𝓁, _}
+ssim_floored_opt = record {
+    loop-by = λ now. now.by ≤ 16;
+    loop-by-measure = λ now. 16 - now.by;
+    loop-bx = λ now. now.bx ≤ 24;
+    loop-bx-measure = λ now. 24 - now.bx;
+    loop-dy = λ now. now.dy ≤ 10;
+    loop-dy-measure = λ now. 10 - now.dy;
+    loop-dx = λ now. now.dx ≤ 10;
+    loop-dx-measure = λ now. 10 - now.dx;
+}
+
+abbrev pub luma_mae_opt {𝓁} : luma_mae_opt-given {𝓁, _}
+luma_mae_opt = record {
+    loop-i = λ now.
+        (now.i ≤ 38400)
+        × (now.i % 4 ≡ 0);
+    loop-i-measure = λ now. 38400 - now.i;
+}
+
+abbrev pub prewitt_row_opt {𝓁} : prewitt_row_opt-given {𝓁, _}
+prewitt_row_opt = record {
+    loop-x = λ now.
+        (1 ≤ now.x)
+        × (now.x ≤ 233)
+        × (length now.grad_out.old ≡ length now.args.grad_out.old);
+    loop-x-measure = λ now. 233 - now.x;
+    loop-xt = λ now.
+        (233 ≤ now.xt)
+        × (now.xt ≤ 239)
+        × (length now.grad_out.old ≡ length now.args.grad_out.old);
+    loop-xt-measure = λ now. 239 - now.xt;
+}
+
+abbrev pub gmsd_row_opt {𝓁} : gmsd_row_opt-given {𝓁, _}
+gmsd_row_opt = record {
+    loop-x = λ now.
+        (now.x ≤ 240)
+        × (now.x % 8 ≡ 0)
+        × (length now.gms_out.old ≡ length now.args.gms_out.old);
+    loop-x-measure = λ now. 240 - now.x;
+}
+
+abbrev pub gmsd_opt {𝓁} : gmsd_opt-given {𝓁, _}
+gmsd_opt = record {
+    loop-y = λ now.
+        (1 ≤ now.y)
+        × (now.y ≤ 159)
+        × (length now.r0 ≡ 240)
+        × (length now.r1 ≡ 240)
+        × (length now.r2 ≡ 240)
+        × (length now.c0 ≡ 240)
+        × (length now.c1 ≡ 240)
+        × (length now.c2 ≡ 240)
+        × (length now.gms.old ≡ length now.args.gms.old);
+    loop-y-measure = λ now. 159 - now.y;
+    loop-i = λ now. now.i ≤ 38400;
+    loop-i-measure = λ now. 38400 - now.i;
+    loop-j = λ now. now.j ≤ 38400;
+    loop-j-measure = λ now. 38400 - now.j;
+}
+
+abbrev pub mel_energies_opt {𝓁} : mel_energies_opt-given {𝓁, _}
+mel_energies_opt = record {
+    loop-kv = λ now.
+        (now.kv ≤ now.args.n_power_bins)
+        × (length now.power ≡ 516);
+    loop-kv-measure = λ now. now.args.n_power_bins - now.kv;
+    loop-ks = λ now.
+        (now.ks ≤ now.args.n_power_bins)
+        × (length now.power ≡ 516);
+    loop-ks-measure = λ now. now.args.n_power_bins - now.ks;
+    loop-m = λ now.
+        (now.m ≤ 40)
+        × (length now.out_energies.old ≡ length now.args.out_energies.old);
+    loop-m-measure = λ now. 40 - now.m;
+    loop-j = λ now. now.j ≤ now.len;
+    loop-j-measure = λ now. now.len - now.j;
+}
+
+abbrev pub stereo_left_rms_window_opt {𝓁} : stereo_left_rms_window_opt-given {𝓁, _}
+stereo_left_rms_window_opt = record {
+    loop-i = λ now.
+        (now.i ≤ 1024)
+        × (now.i % 4 ≡ 0)
+        × (length now.out_re.old ≡ length now.args.out_re.old);
+    loop-i-measure = λ now. 1024 - now.i;
+}
+
+abbrev pub l1_diff_opt {𝓁} : l1_diff_opt-given {𝓁, _}
+l1_diff_opt = record {
+    loop-i = λ now. now.i ≤ 40;
+    loop-i-measure = λ now. 40 - now.i;
+    loop-j = λ now. now.j ≤ 40;
+    loop-j-measure = λ now. 40 - now.j;
+}
+
+abbrev pub verify_luma_luts {𝓁} : verify_luma_luts-given {𝓁, _}
+verify_luma_luts = record {
+    loop-c = λ now. now.c ≤ 32;
+    loop-c-measure = λ now. 32 - now.c;
+}

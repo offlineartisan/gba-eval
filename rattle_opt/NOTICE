@@ -1,0 +1,15 @@
+gba-eval rattle_opt
+License: MIT (SPDX-License-Identifier: MIT)
+
+Library-specific Rattle models, specs, proofs, and FFI harnesses in this
+directory are derived solely from the MIT-licensed `harness/lockstep/` crate of
+https://github.com/mechanize-work/gba-eval (see LICENSE in this directory and
+../LICENSE-MIT). No GPL-3.0 files from `reference/` or `third_party/mesen/`
+were read, modeled, linked, or modified.
+
+This Bazel module depends on external permissive libraries:
+- rattle_dsp_proofs (//dsp_core) from rattlecage (MIT)
+- Rattle / AnTT toolchain from Anthropic (Apache-2.0)
+
+No code, specs, constants, or test vectors from this fork are copied into
+$RATTLE_DSP/proofs/dsp_core/.

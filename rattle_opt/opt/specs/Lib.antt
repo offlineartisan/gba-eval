@@ -1,0 +1,72 @@
+-- SPDX-License-Identifier: MIT
+-- Exact IEEE-754 binary32/binary64 lane specs for gba-eval AVX2 SIMD kernels.
+
+from Prim.Native.Nat use ℕ
+from Rattle.dsp_core.specs.Lanes use clane_f32, clane_f64, lane_f32, lane_f64
+from RattleIeee.Arithmetic use add, div, mul, sqrt, sub
+from RattleIeee.Float use Float, binary32, binary64, canonicalize, with_sign
+from std.Bool use false
+from std.List use List
+
+pub from Rattle.dsp_core.specs.Lanes use clane_f32, clane_f64, lane_f32, lane_f64
+
+-- Exact BT.601 luma binary32 tree: ((c_r * r) + (c_g * g)) + (c_b * b).
+abbrev pub bt601_luma32 : Float → Float → Float → Float → Float → Float → Float
+bt601_luma32 r g b cr cg cb =
+    add binary32
+        (add binary32 (mul binary32 cr r) (mul binary32 cg g))
+        (mul binary32 cb b)
+
+-- Exact Prewitt 3x3 gradient magnitude binary32 tree matching harness/lockstep/src/video.rs:
+--   gx = (((((p02 - p00) + p12) - p10) + p22) - p20) / three
+--   gy = (((((p20 - p00) + p21) - p01) + p22) - p02) / three
+--   mag = sqrt(gx * gx + gy * gy)
+abbrev pub prewitt_gx32 : Float → Float → Float → Float → Float → Float → Float → Float
+prewitt_gx32 p00 p02 p10 p12 p20 p22 three =
+    div binary32
+        (sub binary32
+            (add binary32
+                (sub binary32
+                    (add binary32 (sub binary32 p02 p00) p12)
+                    p10)
+                p22)
+            p20)
+        three
+
+abbrev pub prewitt_gy32 : Float → Float → Float → Float → Float → Float → Float → Float
+prewitt_gy32 p00 p01 p02 p20 p21 p22 three =
+    div binary32
+        (sub binary32
+            (add binary32
+                (sub binary32
+                    (add binary32 (sub binary32 p20 p00) p21)
+                    p01)
+                p22)
+            p02)
+        three
+
+abbrev pub prewitt_mag32 :
+    Float → Float → Float → Float → Float → Float → Float → Float → Float → Float
+prewitt_mag32 p00 p01 p02 p10 p12 p20 p21 p22 three =
+    let gx = prewitt_gx32 p00 p02 p10 p12 p20 p22 three in
+    let gy = prewitt_gy32 p00 p01 p02 p20 p21 p22 three in
+    sqrt binary32 (add binary32 (mul binary32 gx gx) (mul binary32 gy gy))
+
+-- Exact GMS similarity binary32 tree: ((two * gr) * gc + t) / ((gr * gr + gc * gc) + t).
+abbrev pub gms_val32 : Float → Float → Float → Float → Float
+gms_val32 gr gc two t =
+    div binary32
+        (add binary32 (mul binary32 (mul binary32 two gr) gc) t)
+        (add binary32 (add binary32 (mul binary32 gr gr) (mul binary32 gc gc)) t)
+
+-- Exact |r - c| binary32.
+abbrev pub abs_diff32 : Float → Float → Float
+abs_diff32 r c = with_sign false (sub binary32 r c)
+
+-- Exact complex power spectrum binary64: re*re + im*im.
+abbrev pub power_spec64 : Float → Float → Float
+power_spec64 re im = add binary64 (mul binary64 re re) (mul binary64 im im)
+
+-- Exact window multiplication binary64: s * w.
+abbrev pub win_mul64 : Float → Float → Float
+win_mul64 s w = mul binary64 s w

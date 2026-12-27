@@ -1,0 +1,94 @@
+-- SPDX-License-Identifier: MIT
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.dsp_core.specs.Lemmas.Canon use
+    add-canon-l, add-canon-r, div-canon-l, div-canon-r, mul-canon-l, mul-canon-r, sqrt-canon,
+    sub-canon-l, sub-canon-r
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use
+    simd_abs, simd_add_cc, simd_add_cr, simd_add_rc, simd_div_cc, simd_div_cr, simd_f32_op,
+    simd_mul, simd_mul_cc, simd_mul_cr, simd_sqrt, simd_sub_cr
+from Rattle.dsp_core.specs.Lemmas.SimdLanes64 use simd_op64
+use Rattle.gba_eval_opt.crate.needs
+from Rattle.gba_eval_opt.specs use
+    abs_diff32, bt601_luma32, clane_f32, clane_f64, gms_val32, lane_f32, lane_f64, power_spec64,
+    prewitt_gx32, prewitt_gy32, prewitt_mag32, win_mul64
+from RattleIeee.Arithmetic use add, div, mul, sqrt, sub
+from RattleIeee.Float use Float, binary32, binary64, canonicalize, with_sign
+from std.Bool use false
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic =
+    ( with_elements, auto, lanes, at_set_same, at_set_other
+    , add-canon-l, add-canon-r, sub-canon-l, sub-canon-r
+    , mul-canon-l, mul-canon-r, div-canon-l, div-canon-r, sqrt-canon )
+
+pub canon-abs : (x : Float) → canonicalize (with_sign false x) ≡ with_sign false (canonicalize x)
+canon-abs x = grind
+
+pub abs_diff_f32x8-returns {𝓁} : needs.abs_diff_f32x8-returns-goal {𝓁}
+abs_diff_f32x8-returns known l lt =
+    let hd = simd_f32_op (sub binary32) known.args.r known.args.c known.sub-d.result l known.sub-d.ensures.value omega omega in
+    let ha = simd_abs known.sub-d.result known.abs.result l known.abs.ensures.value omega in
+    let hc = canon-abs (lane_f32 known.sub-d.result l) in
+    grind_qf only (hd, ha, hc)
+
+pub bt601_luma_f32x8-returns {𝓁} : needs.bt601_luma_f32x8-returns-goal {𝓁}
+bt601_luma_f32x8-returns known l lt =
+    let hpr = simd_mul known.args.cr known.args.r known.mul-pr.result l known.mul-pr.ensures.value omega omega in
+    let hpg = simd_mul known.args.cg known.args.g known.mul-pg.result l known.mul-pg.ensures.value omega omega in
+    let hpb = simd_mul known.args.cb known.args.b known.mul-pb.result l known.mul-pb.ensures.value omega omega in
+    let hsrg = simd_add_cc known.mul-pr.result known.mul-pg.result known.add-srg.result l known.add-srg.ensures.value omega omega in
+    let htot = simd_add_cc known.add-srg.result known.mul-pb.result known.add.result l known.add.ensures.value omega omega in
+    grind_qf only (hpr, hpg, hpb, hsrg, htot)
+
+pub prewitt_grad_f32x8-returns {𝓁} : needs.prewitt_grad_f32x8-returns-goal {𝓁}
+prewitt_grad_f32x8-returns known l lt =
+    let hgx1 = simd_f32_op (sub binary32) known.args.p02 known.args.p00 known.sub-gx1.result l known.sub-gx1.ensures.value omega omega in
+    let hgx2 = simd_add_cr known.sub-gx1.result known.args.p12 known.add-gx2.result l known.add-gx2.ensures.value omega omega in
+    let hgx3 = simd_sub_cr known.add-gx2.result known.args.p10 known.sub-gx3.result l known.sub-gx3.ensures.value omega omega in
+    let hgx4 = simd_add_cr known.sub-gx3.result known.args.p22 known.add-gx4.result l known.add-gx4.ensures.value omega omega in
+    let hgx5 = simd_sub_cr known.add-gx4.result known.args.p20 known.sub-gx5.result l known.sub-gx5.ensures.value omega omega in
+    let hgx = simd_div_cr known.sub-gx5.result known.args.three known.div-gx.result l known.div-gx.ensures.value omega omega in
+
+    let hgy1 = simd_f32_op (sub binary32) known.args.p20 known.args.p00 known.sub-gy1.result l known.sub-gy1.ensures.value omega omega in
+    let hgy2 = simd_add_cr known.sub-gy1.result known.args.p21 known.add-gy2.result l known.add-gy2.ensures.value omega omega in
+    let hgy3 = simd_sub_cr known.add-gy2.result known.args.p01 known.sub-gy3.result l known.sub-gy3.ensures.value omega omega in
+    let hgy4 = simd_add_cr known.sub-gy3.result known.args.p22 known.add-gy4.result l known.add-gy4.ensures.value omega omega in
+    let hgy5 = simd_sub_cr known.add-gy4.result known.args.p02 known.sub-gy5.result l known.sub-gy5.ensures.value omega omega in
+    let hgy = simd_div_cr known.sub-gy5.result known.args.three known.div-gy.result l known.div-gy.ensures.value omega omega in
+
+    let hgx2sq = simd_mul_cc known.div-gx.result known.div-gx.result known.mul-gx2_sq.result l known.mul-gx2_sq.ensures.value omega omega in
+    let hgy2sq = simd_mul_cc known.div-gy.result known.div-gy.result known.mul-gy2_sq.result l known.mul-gy2_sq.ensures.value omega omega in
+    let hmag2 = simd_add_cc known.mul-gx2_sq.result known.mul-gy2_sq.result known.add-mag2.result l known.add-mag2.ensures.value omega omega in
+    let hsqrt = simd_sqrt known.add-mag2.result known.sqrt.result l known.sqrt.ensures.value omega in
+    let csqrt = sqrt-canon binary32 (lane_f32 known.add-mag2.result l) in
+    grind_qf only (hgx1, hgx2, hgx3, hgx4, hgx5, hgx, hgy1, hgy2, hgy3, hgy4, hgy5, hgy, hgx2sq, hgy2sq, hmag2, hsqrt, csqrt)
+
+pub gms_step_f32x8-returns {𝓁} : needs.gms_step_f32x8-returns-goal {𝓁}
+gms_step_f32x8-returns known l lt =
+    let h2g = simd_mul known.args.two known.args.gr known.mul-two_gr.result l known.mul-two_gr.ensures.value omega omega in
+    let hprod = simd_mul_cr known.mul-two_gr.result known.args.gc known.mul-prod.result l known.mul-prod.ensures.value omega omega in
+    let hnum = simd_add_cr known.mul-prod.result known.args.t known.add-num.result l known.add-num.ensures.value omega omega in
+    let hgr2 = simd_mul known.args.gr known.args.gr known.mul-gr2.result l known.mul-gr2.ensures.value omega omega in
+    let hgc2 = simd_mul known.args.gc known.args.gc known.mul-gc2.result l known.mul-gc2.ensures.value omega omega in
+    let hsq = simd_add_cc known.mul-gr2.result known.mul-gc2.result known.add-sq_sum.result l known.add-sq_sum.ensures.value omega omega in
+    let hden = simd_add_cr known.add-sq_sum.result known.args.t known.add-den.result l known.add-den.ensures.value omega omega in
+    let hdiv = simd_div_cc known.add-num.result known.add-den.result known.div.result l known.div.ensures.value omega omega in
+    grind_qf only (h2g, hprod, hnum, hgr2, hgc2, hsq, hden, hdiv)
+
+pub power_spec_f64x4-returns {𝓁} : needs.power_spec_f64x4-returns-goal {𝓁}
+power_spec_f64x4-returns known l lt =
+    let hre2 = simd_op64 (mul binary64) known.args.re known.args.re known.mul-re2.result l known.mul-re2.ensures.value omega omega in
+    let him2 = simd_op64 (mul binary64) known.args.im known.args.im known.mul-im2.result l known.mul-im2.ensures.value omega omega in
+    let hsum = simd_op64 (add binary64) known.mul-re2.result known.mul-im2.result known.add.result l known.add.ensures.value omega omega in
+    let cl = add-canon-l binary64 (lane_f64 known.mul-re2.result l) (lane_f64 known.mul-im2.result l) in
+    let cr = add-canon-r binary64 (clane_f64 known.mul-re2.result l) (lane_f64 known.mul-im2.result l) in
+    grind_qf only (hre2, him2, hsum, cl, cr)
+
+pub win_mul_f64x4-returns {𝓁} : needs.win_mul_f64x4-returns-goal {𝓁}
+win_mul_f64x4-returns known l lt =
+    simd_op64 (mul binary64) known.args.s known.args.w known.mul.result l known.mul.ensures.value omega omega

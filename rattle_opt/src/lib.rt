@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: MIT
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge exporting paired verified scalar (`gba_eval_base`) and AVX2 SIMD
+//! (`gba_eval_opt`) kernels for `mechanize-work/gba-eval` (`harness/lockstep`).
+
+ghost { from native.List use get_or };
+
+// ============================================================================
+// Baseline (`gba_eval_base`) exports
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_ssim_floored_base(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+    r_buf: &mut [f32],
+    c_buf: &mut [f32],
+) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+        × (38400 ≤ length r_buf.old)
+        × (38400 ≤ length c_buf.old)
+    }
+    ensures {
+        (length r_buf.new ≡ length r_buf.old)
+        × (length c_buf.new ≡ length c_buf.old)
+    }
+{
+    gba_eval_base::ssim_floored_base(ref_fb, cand_fb, r_buf, c_buf)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_luma_mae_base(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+    r_buf: &mut [f32],
+    c_buf: &mut [f32],
+) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+        × (38400 ≤ length r_buf.old)
+        × (38400 ≤ length c_buf.old)
+    }
+    ensures {
+        (length r_buf.new ≡ length r_buf.old)
+        × (length c_buf.new ≡ length c_buf.old)
+    }
+{
+    gba_eval_base::luma_mae_base(ref_fb, cand_fb, r_buf, c_buf)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_gmsd_base(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+    ref_luma: &mut [f32],
+    cand_luma: &mut [f32],
+    gr: &mut [f32],
+    gc: &mut [f32],
+    gms: &mut [f32],
+) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+        × (38400 ≤ length ref_luma.old)
+        × (38400 ≤ length cand_luma.old)
+        × (38400 ≤ length gr.old)
+        × (38400 ≤ length gc.old)
+        × (38400 ≤ length gms.old)
+    }
+    ensures {
+        (length ref_luma.new ≡ length ref_luma.old)
+        × (length cand_luma.new ≡ length cand_luma.old)
+        × (length gr.new ≡ length gr.old)
+        × (length gc.new ≡ length gc.old)
+        × (length gms.new ≡ length gms.old)
+    }
+{
+    gba_eval_base::gmsd_base(ref_fb, cand_fb, ref_luma, cand_luma, gr, gc, gms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_mel_energies_base(
+    fft_re: &[f64],
+    fft_im: &[f64],
+    dense_filters: &[f64],
+    out_energies: &mut [f64],
+)
+    requires {
+        (513 ≤ length fft_re.now)
+        × (513 ≤ length fft_im.now)
+        × (20520 ≤ length dense_filters.now)
+        × (40 ≤ length out_energies.old)
+    }
+    ensures { length out_energies.new ≡ length out_energies.old }
+{
+    gba_eval_base::mel_energies_base(fft_re, fft_im, dense_filters, out_energies);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_stereo_left_rms_window_base(
+    stereo_i16: &[i16],
+    window: &[f64],
+    start_sample: usize,
+    left_scratch: &mut [f64],
+    out_re: &mut [f64],
+) -> f64
+    requires {
+        (start_sample ≤ 100_000_000)
+        × (2 * (start_sample + 1023) < length stereo_i16.now)
+        × (1024 ≤ length window.now)
+        × (1024 ≤ length left_scratch.old)
+        × (1024 ≤ length out_re.old)
+    }
+    ensures {
+        (length left_scratch.new ≡ length left_scratch.old)
+        × (length out_re.new ≡ length out_re.old)
+    }
+{
+    gba_eval_base::stereo_left_rms_window_base(
+        stereo_i16,
+        window,
+        start_sample,
+        left_scratch,
+        out_re,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_l1_diff_base(a: &[f64], b: &[f64]) -> f64
+    requires {
+        (40 ≤ length a.now)
+        × (40 ≤ length b.now)
+    }
+{
+    gba_eval_base::l1_diff_base(a, b)
+}
+
+// ============================================================================
+// Optimized AVX2 (`gba_eval_opt`) exports
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_ssim_floored_opt(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+    }
+{
+    gba_eval_opt::ssim_floored_opt(ref_fb, cand_fb)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_luma_mae_opt(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+    }
+{
+    gba_eval_opt::luma_mae_opt(ref_fb, cand_fb)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_gmsd_opt(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+    gms: &mut [f32],
+) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+        × (38400 ≤ length gms.old)
+    }
+    ensures { length gms.new ≡ length gms.old }
+{
+    gba_eval_opt::gmsd_opt(ref_fb, cand_fb, gms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_mel_energies_opt(
+    fft_re: &[f64],
+    fft_im: &[f64],
+    n_power_bins: usize,
+    band_k_start: &[u32],
+    band_w_off: &[u32],
+    band_len: &[u32],
+    sparse_w: &[f64],
+    out_energies: &mut [f64],
+)
+    requires {
+        (n_power_bins ≤ 513)
+        × (513 ≤ length fft_re.now)
+        × (513 ≤ length fft_im.now)
+        × (40 ≤ length band_k_start.now)
+        × (40 ≤ length band_w_off.now)
+        × (40 ≤ length band_len.now)
+        × (40 ≤ length out_energies.old)
+        × ((m : ℕ) → m < 40 →
+            get_or band_k_start.now m 0 + get_or band_len.now m 0 ≤ n_power_bins)
+        × ((m : ℕ) → m < 40 →
+            get_or band_w_off.now m 0 + get_or band_len.now m 0 ≤ length sparse_w.now)
+    }
+    ensures { length out_energies.new ≡ length out_energies.old }
+{
+    gba_eval_opt::mel_energies_opt(
+        fft_re,
+        fft_im,
+        n_power_bins,
+        band_k_start,
+        band_w_off,
+        band_len,
+        sparse_w,
+        out_energies,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_stereo_left_rms_window_opt(
+    stereo_i16: &[i16],
+    window: &[f64],
+    start_sample: usize,
+    out_re: &mut [f64],
+) -> f64
+    requires {
+        (start_sample ≤ 100_000_000)
+        × (2 * (start_sample + 1023) < length stereo_i16.now)
+        × (1024 ≤ length window.now)
+        × (1024 ≤ length out_re.old)
+    }
+    ensures { length out_re.new ≡ length out_re.old }
+{
+    gba_eval_opt::stereo_left_rms_window_opt(stereo_i16, window, start_sample, out_re)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gba_eval_rattle_l1_diff_opt(a: &[f64], b: &[f64]) -> f64
+    requires {
+        (40 ≤ length a.now)
+        × (40 ≤ length b.now)
+    }
+{
+    gba_eval_opt::l1_diff_opt(a, b)
+}

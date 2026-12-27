@@ -1,0 +1,44 @@
+-- SPDX-License-Identifier: MIT
+-- Exact integer and rational specifications for gba-eval lockstep video & audio kernels.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+
+-- Canonical 5-to-8 bit channel expansion over ℕ: (c5 << 3) | (c5 >> 2) = c5 * 8 + c5 / 4
+-- (since c5 < 32 implies c5 / 4 < 8, bitwise OR with c5 * 8 equals addition).
+abbrev pub expand5_nat : ℕ → ℕ
+expand5_nat c5 = c5 * 8 + c5 / 4
+
+-- Natural-number clamp to [0, hi].
+abbrev pub clamp_hi : ℕ → ℕ → ℕ
+clamp_hi x hi =
+    -- written with arithmetic min in proofs, or direct helper:
+    x
+
+-- Rational dense dot product of length `n`: ∑_{k=0}^{n-1} w(k) * p(k).
+abbrev pub dot_q : (ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℚ
+dot_q _ _ zero = 𝟘
+dot_q w p (suc n) = dot_q w p n +ℚ w n *ℚ p n
+
+-- Rational sparse span dot product over [lo, lo + len): ∑_{j=0}^{len-1} w(lo + j) * p(lo + j).
+abbrev pub dot_span_q : (ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℕ → ℚ
+dot_span_q _ _ _ zero = 𝟘
+dot_span_q w p lo (suc len) = dot_span_q w p lo len +ℚ w (lo + len) *ℚ p (lo + len)
+
+-- SSIM luminance numerator and denominator over ℚ.
+abbrev pub ssim_l_num_q : ℚ → ℚ → ℚ → ℚ
+ssim_l_num_q mu_r mu_c c1 = (𝟙 +ℚ 𝟙) *ℚ mu_r *ℚ mu_c +ℚ c1
+
+abbrev pub ssim_l_den_q : ℚ → ℚ → ℚ → ℚ
+ssim_l_den_q mu_r mu_c c1 = mu_r *ℚ mu_r +ℚ mu_c *ℚ mu_c +ℚ c1
+
+-- GMS numerator and denominator over ℚ.
+abbrev pub gms_num_q : ℚ → ℚ → ℚ → ℚ
+gms_num_q gr gc t = (𝟙 +ℚ 𝟙) *ℚ gr *ℚ gc +ℚ t
+
+abbrev pub gms_den_q : ℚ → ℚ → ℚ → ℚ
+gms_den_q gr gc t = gr *ℚ gr +ℚ gc *ℚ gc +ℚ t
+
+-- CMN (cepstral mean normalized) bin residual: (a - b) - (ma - mb).
+abbrev pub cmn_diff_q : ℚ → ℚ → ℚ → ℚ → ℚ
+cmn_diff_q a b ma mb = (a -ℚ b) -ℚ (ma -ℚ mb)

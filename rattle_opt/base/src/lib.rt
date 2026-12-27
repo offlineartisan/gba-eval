@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: MIT
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified scalar baseline kernels modeling `mechanize-work/gba-eval`
+//! (`harness/lockstep/src/video.rs` and `harness/lockstep/src/audio.rs`).
+//!
+//! Uses `dsp_core` exact binary32/binary64 primitives and `MaybeNan` for total
+//! IEEE-754 square root so every kernel preserves exact upstream operation order
+//! (`0 ULP` Regime B parity vs unmodified `upstream/main`).
+
+use core::num::MaybeNan;
+use dsp_core::{add32, add64, div32, div64, mul32, mul64, sqrt64_total, sub32, sub64};
+
+pub const GBA_W: usize = 240;
+pub const GBA_H: usize = 160;
+pub const GBA_PIXELS: usize = 38_400;
+pub const SSIM_BLOCK: usize = 10;
+pub const GMSD_T: f32 = 170.0;
+pub const SSIM_FLOOR: f32 = 0.15;
+
+pub const LOGMEL_FFT_SIZE: usize = 1024;
+pub const LOGMEL_N_MEL: usize = 40;
+pub const LOGMEL_N_BINS: usize = 513;
+
+#[inline(always)]
+pub fn sqrt32(x: f32) -> f32 {
+    f32::from_bits(MaybeNan::<f32>::new(x).sqrt().to_bits())
+}
+
+#[inline(always)]
+pub fn max0_f32(x: f32) -> f32 {
+    if x >= 0.0 { x } else { 0.0 }
+}
+
+#[inline(always)]
+pub fn clamp01_f32(x: f32) -> f32 {
+    let v0 = if x < 0.0 { 0.0 } else { x };
+    if v0 > 1.0 { 1.0 } else { v0 }
+}
+
+/// Canonical 5-to-8 bit channel expansion: `(c5 << 3) | (c5 >> 2)`.
+#[inline(always)]
+pub fn expand5(c5: u32) -> u32
+    requires { c5 < 32 }
+    ensures { result ≤ 255 }
+{
+    (c5 << 3) | (c5 >> 2)
+}
+
+/// Exact BT.601 luma of one `0xAABBGGRR` pixel after 5-bit quantization & canonical expansion.
+#[inline(always)]
+pub fn pixel_luma_base(px: u32) -> f32 {
+    let r5 = (px & 0xFF) >> 3;
+    let g5 = ((px >> 8) & 0xFF) >> 3;
+    let b5 = ((px >> 16) & 0xFF) >> 3;
+    let r = expand5(r5) as f32;
+    let g = expand5(g5) as f32;
+    let b = expand5(b5) as f32;
+    add32(add32(mul32(0.299, r), mul32(0.587, g)), mul32(0.114, b))
+}
+
+/// Upstream `framebuffer_to_luma`: fills `out[0..38400]` with BT.601 luma.
+pub fn framebuffer_to_luma_base(fb: &[u32], out: &mut [f32])
+    requires {
+        (38400 ≤ length fb.now)
+        × (38400 ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let mut i: usize = 0;
+    while i < GBA_PIXELS {
+        out[i] = pixel_luma_base(fb[i]);
+        i += 1;
+    }
+}
+
+/// Upstream `ssim_floored`: two luma buffers + 24x16 non-overlapping 10x10 blocks.
+pub fn ssim_floored_base(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+    r_buf: &mut [f32],
+    c_buf: &mut [f32],
+) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+        × (38400 ≤ length r_buf.old)
+        × (38400 ≤ length c_buf.old)
+    }
+    ensures {
+        (length r_buf.new ≡ length r_buf.old)
+        × (length c_buf.new ≡ length c_buf.old)
+    }
+{
+    framebuffer_to_luma_base(ref_fb, r_buf);
+    framebuffer_to_luma_base(cand_fb, c_buf);
+
+    let c1_base = mul32(0.01, 255.0);
+    let c1 = mul32(c1_base, c1_base);
+    let c2_base = mul32(0.03, 255.0);
+    let c2 = mul32(c2_base, c2_base);
+
+    let mut sum_defect: f32 = 0.0;
+    let mut y: usize = 0;
+    while y + SSIM_BLOCK <= GBA_H {
+        let mut x: usize = 0;
+        while x + SSIM_BLOCK <= GBA_W {
+            let mut s_r: f32 = 0.0;
+            let mut s_c: f32 = 0.0;
+            let mut ss_r: f32 = 0.0;
+            let mut ss_c: f32 = 0.0;
+            let mut sxy: f32 = 0.0;
+            let n: f32 = 100.0;
+            let mut dy: usize = 0;
+            while dy < SSIM_BLOCK {
+                let mut dx: usize = 0;
+                while dx < SSIM_BLOCK {
+                    let idx = (y + dy) * GBA_W + (x + dx);
+                    let rv = r_buf[idx];
+                    let cv = c_buf[idx];
+                    s_r = add32(s_r, rv);
+                    s_c = add32(s_c, cv);
+                    ss_r = add32(ss_r, mul32(rv, rv));
+                    ss_c = add32(ss_c, mul32(cv, cv));
+                    sxy = add32(sxy, mul32(rv, cv));
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            let mu_r = div32(s_r, n);
+            let mu_c = div32(s_c, n);
+            let var_r = max0_f32(sub32(div32(ss_r, n), mul32(mu_r, mu_r)));
+            let var_c = max0_f32(sub32(div32(ss_c, n), mul32(mu_c, mu_c)));
+            let cov = sub32(div32(sxy, n), mul32(mu_r, mu_c));
+            let l_num = add32(mul32(mul32(2.0, mu_r), mu_c), c1);
+            let l_den = add32(add32(mul32(mu_r, mu_r), mul32(mu_c, mu_c)), c1);
+            let l = div32(l_num, l_den);
+            let cs_num = add32(mul32(2.0, cov), c2);
+            let cs_den = add32(add32(var_r, var_c), c2);
+            let cs = div32(cs_num, cs_den);
+            let block_ssim = clamp01_f32(mul32(l, cs));
+            let block_defect = sub32(1.0, block_ssim);
+            if block_defect >= SSIM_FLOOR {
+                sum_defect = add32(sum_defect, block_defect);
+            }
+            x += SSIM_BLOCK;
+        }
+        y += SSIM_BLOCK;
+    }
+    clamp01_f32(div32(sum_defect, 384.0))
+}
+
+/// Upstream `luma_mae`: two luma buffers + pixel-wise absolute difference mean.
+pub fn luma_mae_base(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+    r_buf: &mut [f32],
+    c_buf: &mut [f32],
+) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+        × (38400 ≤ length r_buf.old)
+        × (38400 ≤ length c_buf.old)
+    }
+    ensures {
+        (length r_buf.new ≡ length r_buf.old)
+        × (length c_buf.new ≡ length c_buf.old)
+    }
+{
+    framebuffer_to_luma_base(ref_fb, r_buf);
+    framebuffer_to_luma_base(cand_fb, c_buf);
+    let mut acc: f32 = 0.0;
+    let mut i: usize = 0;
+    while i < GBA_PIXELS {
+        acc = add32(acc, sub32(r_buf[i], c_buf[i]).abs());
+        i += 1;
+    }
+    div32(acc, 38400.0)
+}
+
+#[inline(always)]
+fn clamp_coord(v: usize, delta: usize, max_val: usize) -> usize
+    requires { (delta ≤ 2) × (v ≤ max_val) }
+    ensures { result ≤ max_val }
+{
+    if delta == 0 {
+        if v == 0 { 0 } else { v - 1 }
+    } else if delta == 1 {
+        v
+    } else if v < max_val {
+        v + 1
+    } else {
+        max_val
+    }
+}
+
+#[inline(always)]
+fn at_clamped(luma: &[f32], x: usize, dx: usize, y: usize, dy: usize) -> f32
+    requires {
+        (38400 ≤ length luma.now)
+        × (x < 240)
+        × (y < 160)
+        × (dx ≤ 2)
+        × (dy ≤ 2)
+    }
+{
+    let xc = clamp_coord(x, dx, 239);
+    let yc = clamp_coord(y, dy, 159);
+    luma[yc * GBA_W + xc]
+}
+
+/// Upstream `gradient_magnitude` with replicated boundary clamping.
+pub fn gradient_magnitude_base(luma: &[f32], out: &mut [f32])
+    requires {
+        (38400 ≤ length luma.now)
+        × (38400 ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let mut y: usize = 0;
+    while y < GBA_H {
+        let mut x: usize = 0;
+        while x < GBA_W {
+            let p00 = at_clamped(luma, x, 0, y, 0);
+            let p01 = at_clamped(luma, x, 1, y, 0);
+            let p02 = at_clamped(luma, x, 2, y, 0);
+            let p10 = at_clamped(luma, x, 0, y, 1);
+            let p12 = at_clamped(luma, x, 2, y, 1);
+            let p20 = at_clamped(luma, x, 0, y, 2);
+            let p21 = at_clamped(luma, x, 1, y, 2);
+            let p22 = at_clamped(luma, x, 2, y, 2);
+
+            let gx = div32(
+                sub32(add32(sub32(add32(sub32(p02, p00), p12), p10), p22), p20),
+                3.0,
+            );
+            let gy = div32(
+                sub32(add32(sub32(add32(sub32(p20, p00), p21), p01), p22), p02),
+                3.0,
+            );
+            out[y * GBA_W + x] = sqrt32(add32(mul32(gx, gx), mul32(gy, gy)));
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Upstream `gmsd`: 5 full-frame buffers (`ref_luma`, `cand_luma`, `gr`, `gc`, `gms`).
+pub fn gmsd_base(
+    ref_fb: &[u32],
+    cand_fb: &[u32],
+    ref_luma: &mut [f32],
+    cand_luma: &mut [f32],
+    gr: &mut [f32],
+    gc: &mut [f32],
+    gms: &mut [f32],
+) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+        × (38400 ≤ length ref_luma.old)
+        × (38400 ≤ length cand_luma.old)
+        × (38400 ≤ length gr.old)
+        × (38400 ≤ length gc.old)
+        × (38400 ≤ length gms.old)
+    }
+    ensures {
+        (length ref_luma.new ≡ length ref_luma.old)
+        × (length cand_luma.new ≡ length cand_luma.old)
+        × (length gr.new ≡ length gr.old)
+        × (length gc.new ≡ length gc.old)
+        × (length gms.new ≡ length gms.old)
+    }
+{
+    framebuffer_to_luma_base(ref_fb, ref_luma);
+    framebuffer_to_luma_base(cand_fb, cand_luma);
+    gradient_magnitude_base(ref_luma, gr);
+    gradient_magnitude_base(cand_luma, gc);
+
+    let n: f32 = 38400.0;
+    let mut mean: f32 = 0.0;
+    let mut i: usize = 0;
+    while i < GBA_PIXELS {
+        let a = gr[i];
+        let b = gc[i];
+        let num = add32(mul32(mul32(2.0, a), b), GMSD_T);
+        let den = add32(add32(mul32(a, a), mul32(b, b)), GMSD_T);
+        let v = div32(num, den);
+        gms[i] = v;
+        mean = add32(mean, v);
+        i += 1;
+    }
+    mean = div32(mean, n);
+    let mut var: f32 = 0.0;
+    let mut j: usize = 0;
+    while j < GBA_PIXELS {
+        let d = sub32(gms[j], mean);
+        var = add32(var, mul32(d, d));
+        j += 1;
+    }
+    sqrt32(div32(var, n))
+}
+
+/// Upstream dense `[40][513]` mel filterbank dot product with in-loop `norm_sqr()`.
+pub fn mel_energies_base(
+    fft_re: &[f64],
+    fft_im: &[f64],
+    dense_filters: &[f64],
+    out_energies: &mut [f64],
+)
+    requires {
+        (513 ≤ length fft_re.now)
+        × (513 ≤ length fft_im.now)
+        × (20520 ≤ length dense_filters.now)
+        × (40 ≤ length out_energies.old)
+    }
+    ensures { length out_energies.new ≡ length out_energies.old }
+{
+    let mut m: usize = 0;
+    while m < LOGMEL_N_MEL {
+        let row_off = m * LOGMEL_N_BINS;
+        let mut e: f64 = 0.0;
+        let mut k: usize = 0;
+        while k < LOGMEL_N_BINS {
+            let w = dense_filters[row_off + k];
+            let re = fft_re[k];
+            let im = fft_im[k];
+            let p = add64(mul64(re, re), mul64(im, im));
+            e = add64(e, mul64(w, p));
+            k += 1;
+        }
+        out_energies[m] = e;
+        m += 1;
+    }
+}
+
+/// Upstream stereo-left extraction + RMS + Hann windowing for one 1024-sample STFT window.
+pub fn stereo_left_rms_window_base(
+    stereo_i16: &[i16],
+    window: &[f64],
+    start_sample: usize,
+    left_scratch: &mut [f64],
+    out_re: &mut [f64],
+) -> f64
+    requires {
+        (start_sample ≤ 100_000_000)
+        × (2 * (start_sample + 1023) < length stereo_i16.now)
+        × (1024 ≤ length window.now)
+        × (1024 ≤ length left_scratch.old)
+        × (1024 ≤ length out_re.old)
+    }
+    ensures {
+        (length left_scratch.new ≡ length left_scratch.old)
+        × (length out_re.new ≡ length out_re.old)
+    }
+{
+    let mut i0: usize = 0;
+    while i0 < LOGMEL_FFT_SIZE {
+        left_scratch[i0] = stereo_i16[2 * (start_sample + i0)] as f64;
+        i0 += 1;
+    }
+    let mut sum_sq: f64 = 0.0;
+    let mut i1: usize = 0;
+    while i1 < LOGMEL_FFT_SIZE {
+        let s = left_scratch[i1];
+        sum_sq = add64(sum_sq, mul64(s, s));
+        i1 += 1;
+    }
+    let mut i2: usize = 0;
+    while i2 < LOGMEL_FFT_SIZE {
+        out_re[i2] = mul64(left_scratch[i2], window[i2]);
+        i2 += 1;
+    }
+    sqrt64_total(div64(sum_sq, 1024.0))
+}
+
+/// Upstream CMN L1 distance between two 40-bin log-mel frames (`audio::l1_diff`).
+pub fn l1_diff_base(a: &[f64], b: &[f64]) -> f64
+    requires {
+        (40 ≤ length a.now)
+        × (40 ≤ length b.now)
+    }
+{
+    let mut sa: f64 = 0.0;
+    let mut sb: f64 = 0.0;
+    let mut i: usize = 0;
+    while i < LOGMEL_N_MEL {
+        sa = add64(sa, a[i]);
+        sb = add64(sb, b[i]);
+        i += 1;
+    }
+    let a_mean = div64(sa, 40.0);
+    let b_mean = div64(sb, 40.0);
+    let mean_delta = sub64(a_mean, b_mean);
+    let mut s: f64 = 0.0;
+    let mut j: usize = 0;
+    while j < LOGMEL_N_MEL {
+        s = add64(s, sub64(sub64(a[j], b[j]), mean_delta).abs());
+        j += 1;
+    }
+    s
+}
+
+#[test]
+fn test_expand5_and_luma_base()
+    panics_only_if { ⊤ }
+{
+    assert!(expand5(0) == 0);
+    assert!(expand5(31) == 255);
+    let black = pixel_luma_base(0xFF00_0000);
+    assert!(black == 0.0_f32);
+    let white = pixel_luma_base(0x00FF_FFFF);
+    assert!(white == 255.0_f32);
+}
+
+#[test]
+fn test_l1_diff_base_zero_on_equal()
+    panics_only_if { ⊤ }
+{
+    let a = [1.5_f64; 40];
+    let b = [1.5_f64; 40];
+    assert!(l1_diff_base(&a, &b) == 0.0_f64);
+}

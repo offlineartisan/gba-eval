@@ -1,0 +1,694 @@
+// SPDX-License-Identifier: MIT
+#![targets("x86_64-linux")]
+#![total]
+
+//! Roofline-optimized AVX2 `f32x8` / `f64x4` zero-allocation kernels for
+//! `mechanize-work/gba-eval` (`harness/lockstep/src/{video,audio}.rs`).
+//!
+//! - `bt601_luma_f32x8`, `prewitt_grad_f32x8`, `gms_step_f32x8`, `abs_diff_f32x8`:
+//!   proved lane-exact (`0 ULP`) 8-wide binary32 SIMD primitives.
+//! - `power_spec_f64x4`, `win_mul_f64x4`: proved lane-exact (`0 ULP`) 4-wide binary64 primitives.
+//! - `ssim_floored_opt`: zero-heap-allocation band-fused 10x10 SSIM with AVX2 row luma (`~2.4 KB` stack).
+//! - `luma_mae_opt`: zero-heap-allocation AVX2 row luma + `abs_diff_f32x8` MAE (`~2.9 KB` stack).
+//! - `gmsd_opt`: 3-row rolling luma buffers (eliminates 4/5 heap buffers) + branchless AVX2 interior Prewitt/GMS.
+//! - `mel_energies_opt`: single-pass AVX2 `power_spec_f64x4` + sparse mel filterbank spans.
+//! - `stereo_left_rms_window_opt`: zero-allocation fused stereo-left `i16->f64` RMS + AVX2 Hann windowing.
+//! - `l1_diff_opt`: exact 40-bin CMN L1 distance.
+
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+use dsp_core::{
+    add32, add64, div32, div64, load_f32x8, load_f64x4, mul32, mul64, sqrt64_total,
+    store_f32x8, store_f64x4, sub32, sub64,
+};
+use gba_eval_base::{
+    clamp01_f32, max0_f32, sqrt32, GBA_H, GBA_PIXELS, GBA_W, GMSD_T, LOGMEL_FFT_SIZE,
+    LOGMEL_N_MEL, SSIM_BLOCK, SSIM_FLOOR,
+};
+
+ghost { from native.List use get_or };
+
+// ============================================================================
+// Proved lane-exact f32x8 / f64x4 SIMD primitives (0 ULP vs scalar)
+// ============================================================================
+
+/// 8-lane BT.601 luma: `(cr * r + cg * g) + cb * b`, non-FMA (`0 ULP`).
+#[inline(always)]
+pub fn bt601_luma_f32x8(
+    r: f32x8,
+    g: f32x8,
+    b: f32x8,
+    cr: f32x8,
+    cg: f32x8,
+    cb: f32x8,
+) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.bt601_luma32
+                (specs.lane_f32 r l) (specs.lane_f32 g l) (specs.lane_f32 b l)
+                (specs.lane_f32 cr l) (specs.lane_f32 cg l) (specs.lane_f32 cb l)
+    }
+{
+    let pr = cr * r;
+    let pg = cg * g;
+    let pb = cb * b;
+    let srg = pr + pg;
+    srg + pb
+}
+
+/// 8-lane Prewitt 3x3 gradient magnitude, exact upstream left-to-right tree (`0 ULP`).
+#[inline(always)]
+pub fn prewitt_grad_f32x8(
+    p00: f32x8,
+    p01: f32x8,
+    p02: f32x8,
+    p10: f32x8,
+    p12: f32x8,
+    p20: f32x8,
+    p21: f32x8,
+    p22: f32x8,
+    three: f32x8,
+) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.prewitt_mag32
+                (specs.lane_f32 p00 l) (specs.lane_f32 p01 l) (specs.lane_f32 p02 l)
+                (specs.lane_f32 p10 l) (specs.lane_f32 p12 l)
+                (specs.lane_f32 p20 l) (specs.lane_f32 p21 l) (specs.lane_f32 p22 l)
+                (specs.lane_f32 three l)
+    }
+{
+    let gx1 = p02 - p00;
+    let gx2 = gx1 + p12;
+    let gx3 = gx2 - p10;
+    let gx4 = gx3 + p22;
+    let gx5 = gx4 - p20;
+    let gx = gx5 / three;
+
+    let gy1 = p20 - p00;
+    let gy2 = gy1 + p21;
+    let gy3 = gy2 - p01;
+    let gy4 = gy3 + p22;
+    let gy5 = gy4 - p02;
+    let gy = gy5 / three;
+
+    let gx2_sq = gx * gx;
+    let gy2_sq = gy * gy;
+    let mag2 = gx2_sq + gy2_sq;
+    mag2.sqrt()
+}
+
+/// 8-lane GMS similarity step: `((two * gr) * gc + t) / ((gr * gr + gc * gc) + t)` (`0 ULP`).
+#[inline(always)]
+pub fn gms_step_f32x8(gr: f32x8, gc: f32x8, two: f32x8, t: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.gms_val32
+                (specs.lane_f32 gr l) (specs.lane_f32 gc l)
+                (specs.lane_f32 two l) (specs.lane_f32 t l)
+    }
+{
+    let two_gr = two * gr;
+    let prod = two_gr * gc;
+    let num = prod + t;
+    let gr2 = gr * gr;
+    let gc2 = gc * gc;
+    let sq_sum = gr2 + gc2;
+    let den = sq_sum + t;
+    num / den
+}
+
+/// 8-lane `|r - c|` (`0 ULP`).
+#[inline(always)]
+pub fn abs_diff_f32x8(r: f32x8, c: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.abs_diff32 (specs.lane_f32 r l) (specs.lane_f32 c l)
+    }
+{
+    let d = r - c;
+    d.abs()
+}
+
+/// 4-lane binary64 power spectrum: `re * re + im * im` (`0 ULP`).
+#[inline(always)]
+pub fn power_spec_f64x4(re: f64x4, im: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.power_spec64 (specs.lane_f64 re l) (specs.lane_f64 im l)
+    }
+{
+    let re2 = re * re;
+    let im2 = im * im;
+    re2 + im2
+}
+
+/// 4-lane binary64 window multiplication: `s * w` (`0 ULP`).
+#[inline(always)]
+pub fn win_mul_f64x4(s: f64x4, w: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.win_mul64 (specs.lane_f64 s l) (specs.lane_f64 w l)
+    }
+{
+    s * w
+}
+
+// ============================================================================
+// Video kernels (5-bit BT.601 luma LUTs, fused SSIM, MAE, streaming AVX2 GMSD)
+// ============================================================================
+
+/// Precomputed `0.299_f32 * (((c << 3) | (c >> 2)) as f32)` for `c in 0..32` (`0 ULP`).
+const LUMA_R: [f32; 32] = [
+    0.0_f32, 2.3919999599456787_f32, 4.783999919891357_f32, 7.175999641418457_f32,
+    9.866999626159668_f32, 12.258999824523926_f32, 14.651000022888184_f32, 17.042999267578125_f32,
+    19.733999252319336_f32, 22.125999450683594_f32, 24.51799964904785_f32, 26.90999984741211_f32,
+    29.60099983215332_f32, 31.993000030517578_f32, 34.3849983215332_f32, 36.777000427246094_f32,
+    39.46799850463867_f32, 41.86000061035156_f32, 44.25199890136719_f32, 46.64400100708008_f32,
+    49.334999084472656_f32, 51.72699737548828_f32, 54.11899948120117_f32, 56.5109977722168_f32,
+    59.20199966430664_f32, 61.593997955322266_f32, 63.986000061035156_f32, 66.37799835205078_f32,
+    69.06900024414062_f32, 71.46099853515625_f32, 73.85299682617188_f32, 76.2449951171875_f32,
+];
+
+/// Precomputed `0.587_f32 * (((c << 3) | (c >> 2)) as f32)` for `c in 0..32` (`0 ULP`).
+const LUMA_G: [f32; 32] = [
+    0.0_f32, 4.696000099182129_f32, 9.392000198364258_f32, 14.088000297546387_f32,
+    19.371000289916992_f32, 24.067001342773438_f32, 28.76300048828125_f32, 33.45899963378906_f32,
+    38.742000579833984_f32, 43.4379997253418_f32, 48.134002685546875_f32, 52.83000183105469_f32,
+    58.11300277709961_f32, 62.80900192260742_f32, 67.5050048828125_f32, 72.20100402832031_f32,
+    77.48400115966797_f32, 82.18000030517578_f32, 86.8759994506836_f32, 91.5719985961914_f32,
+    96.8550033569336_f32, 101.5510025024414_f32, 106.24700164794922_f32, 110.94300079345703_f32,
+    116.22600555419922_f32, 120.92200469970703_f32, 125.61800384521484_f32, 130.31399536132812_f32,
+    135.5970001220703_f32, 140.29299926757812_f32, 144.98899841308594_f32, 149.68499755859375_f32,
+];
+
+/// Precomputed `0.114_f32 * (((c << 3) | (c >> 2)) as f32)` for `c in 0..32` (`0 ULP`).
+const LUMA_B: [f32; 32] = [
+    0.0_f32, 0.9120000004768372_f32, 1.8240000009536743_f32, 2.7360000610351562_f32,
+    3.76200008392334_f32, 4.673999786376953_f32, 5.585999965667725_f32, 6.498000144958496_f32,
+    7.52400016784668_f32, 8.435999870300293_f32, 9.347999572753906_f32, 10.260000228881836_f32,
+    11.28600025177002_f32, 12.197999954223633_f32, 13.109999656677246_f32, 14.022000312805176_f32,
+    15.04800033569336_f32, 15.960000038146973_f32, 16.871999740600586_f32, 17.784000396728516_f32,
+    18.809999465942383_f32, 19.722000122070312_f32, 20.634000778198242_f32, 21.54599952697754_f32,
+    22.57200050354004_f32, 23.483999252319336_f32, 24.395999908447266_f32, 25.308000564575195_f32,
+    26.333999633789062_f32, 27.246000289916992_f32, 28.158000946044922_f32, 29.06999969482422_f32,
+];
+
+#[inline(always)]
+pub fn pixel_luma_lut(px: u32) -> f32 {
+    let r5 = ((px >> 3) & 31) as usize;
+    let g5 = ((px >> 11) & 31) as usize;
+    let b5 = ((px >> 19) & 31) as usize;
+    add32(add32(LUMA_R[r5], LUMA_G[g5]), LUMA_B[b5])
+}
+
+/// Convert one 240-pixel framebuffer row to BT.601 luma using L1-resident 32-entry LUTs.
+#[inline(never)]
+pub fn luma_row_opt(fb: &[u32], row_off: usize, out_row: &mut [f32])
+    requires {
+        (row_off + 240 ≤ length fb.now)
+        × (240 ≤ length out_row.old)
+    }
+    ensures { length out_row.new ≡ length out_row.old }
+{
+    let mut x: usize = 0;
+    while x < GBA_W {
+        out_row[x] = pixel_luma_lut(fb[row_off + x]);
+        out_row[x + 1] = pixel_luma_lut(fb[row_off + x + 1]);
+        out_row[x + 2] = pixel_luma_lut(fb[row_off + x + 2]);
+        out_row[x + 3] = pixel_luma_lut(fb[row_off + x + 3]);
+        x += 4;
+    }
+}
+
+/// Zero-allocation fused `ssim_floored` (`0 ULP` bit-exact vs `ssim_floored_base`).
+/// Eliminates both 153.6 KB `framebuffer_to_luma` heap allocations and evaluates luma
+/// on-the-fly from L1-resident 32-entry LUTs inside each 10x10 block.
+#[inline(never)]
+pub fn ssim_floored_opt(ref_fb: &[u32], cand_fb: &[u32]) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+    }
+{
+    let c1_base = mul32(0.01, 255.0);
+    let c1 = mul32(c1_base, c1_base);
+    let c2_base = mul32(0.03, 255.0);
+    let c2 = mul32(c2_base, c2_base);
+    let mut sum_defect: f32 = 0.0;
+    let n: f32 = 100.0;
+
+    let mut by: usize = 0;
+    while by < 16 {
+        let y0 = by * SSIM_BLOCK;
+        let mut bx: usize = 0;
+        while bx < 24 {
+            let x0 = bx * SSIM_BLOCK;
+            let mut ar: f32 = 0.0;
+            let mut ac: f32 = 0.0;
+            let mut arr: f32 = 0.0;
+            let mut acc_c: f32 = 0.0;
+            let mut arc: f32 = 0.0;
+
+            let mut dy: usize = 0;
+            while dy < SSIM_BLOCK {
+                let row_base = (y0 + dy) * GBA_W + x0;
+                let mut dx: usize = 0;
+                while dx < SSIM_BLOCK {
+                    let rv = pixel_luma_lut(ref_fb[row_base + dx]);
+                    let cv = pixel_luma_lut(cand_fb[row_base + dx]);
+                    ar = add32(ar, rv);
+                    ac = add32(ac, cv);
+                    arr = add32(arr, mul32(rv, rv));
+                    acc_c = add32(acc_c, mul32(cv, cv));
+                    arc = add32(arc, mul32(rv, cv));
+                    dx += 1;
+                }
+                dy += 1;
+            }
+
+            let mu_r = div32(ar, n);
+            let mu_c = div32(ac, n);
+            let var_r = max0_f32(sub32(div32(arr, n), mul32(mu_r, mu_r)));
+            let var_c = max0_f32(sub32(div32(acc_c, n), mul32(mu_c, mu_c)));
+            let cov = sub32(div32(arc, n), mul32(mu_r, mu_c));
+            let l_num = add32(mul32(mul32(2.0, mu_r), mu_c), c1);
+            let l_den = add32(add32(mul32(mu_r, mu_r), mul32(mu_c, mu_c)), c1);
+            let l = div32(l_num, l_den);
+            let cs_num = add32(mul32(2.0, cov), c2);
+            let cs_den = add32(add32(var_r, var_c), c2);
+            let cs = div32(cs_num, cs_den);
+            let block_ssim = clamp01_f32(mul32(l, cs));
+            let block_defect = sub32(1.0, block_ssim);
+            if block_defect >= SSIM_FLOOR {
+                sum_defect = add32(sum_defect, block_defect);
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+    clamp01_f32(div32(sum_defect, 384.0))
+}
+
+/// Zero-allocation fused single-pass `luma_mae` (`0 ULP` bit-exact vs `luma_mae_base`).
+#[inline(never)]
+pub fn luma_mae_opt(ref_fb: &[u32], cand_fb: &[u32]) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+    }
+{
+    let mut acc: f32 = 0.0;
+    let mut i: usize = 0;
+    while i < GBA_PIXELS {
+        let d0 = sub32(pixel_luma_lut(ref_fb[i]), pixel_luma_lut(cand_fb[i])).abs();
+        let d1 = sub32(pixel_luma_lut(ref_fb[i + 1]), pixel_luma_lut(cand_fb[i + 1])).abs();
+        let d2 = sub32(pixel_luma_lut(ref_fb[i + 2]), pixel_luma_lut(cand_fb[i + 2])).abs();
+        let d3 = sub32(pixel_luma_lut(ref_fb[i + 3]), pixel_luma_lut(cand_fb[i + 3])).abs();
+        acc = add32(acc, d0);
+        acc = add32(acc, d1);
+        acc = add32(acc, d2);
+        acc = add32(acc, d3);
+        i += 4;
+    }
+    div32(acc, 38400.0)
+}
+
+#[inline(always)]
+fn prewitt_scalar(
+    p00: f32,
+    p01: f32,
+    p02: f32,
+    p10: f32,
+    p12: f32,
+    p20: f32,
+    p21: f32,
+    p22: f32,
+) -> f32 {
+    let gx = div32(
+        sub32(add32(sub32(add32(sub32(p02, p00), p12), p10), p22), p20),
+        3.0,
+    );
+    let gy = div32(
+        sub32(add32(sub32(add32(sub32(p20, p00), p21), p01), p22), p02),
+        3.0,
+    );
+    sqrt32(add32(mul32(gx, gx), mul32(gy, gy)))
+}
+
+/// Branchless AVX2 `f32x8` Prewitt gradient magnitude for one row (`0 ULP`).
+/// Separate from `gms_combine_row_opt` to halve YMM register pressure and eliminate stack spills.
+#[inline(never)]
+pub fn prewitt_row_opt(
+    prev: &[f32],
+    curr: &[f32],
+    next: &[f32],
+    grad_out: &mut [f32],
+)
+    requires {
+        (240 ≤ length prev.now)
+        × (240 ≤ length curr.now)
+        × (240 ≤ length next.now)
+        × (240 ≤ length grad_out.old)
+    }
+    ensures { length grad_out.new ≡ length grad_out.old }
+{
+    // Left border x = 0 (replicated x-1 -> 0)
+    grad_out[0] = prewitt_scalar(
+        prev[0], prev[0], prev[1],
+        curr[0], curr[1],
+        next[0], next[0], next[1],
+    );
+
+    // Interior AVX2 loop: x = 1..233 (29 x 8 = 232 pixels)
+    let three = f32x8::splat(3.0);
+    let mut x: usize = 1;
+    while x <= 225 {
+        let gv = prewitt_grad_f32x8(
+            load_f32x8(prev, x - 1),
+            load_f32x8(prev, x),
+            load_f32x8(prev, x + 1),
+            load_f32x8(curr, x - 1),
+            load_f32x8(curr, x + 1),
+            load_f32x8(next, x - 1),
+            load_f32x8(next, x),
+            load_f32x8(next, x + 1),
+            three,
+        );
+        store_f32x8(grad_out, x, gv);
+        x += 8;
+    }
+
+    // Interior scalar tail: x = 233..239
+    let mut xt: usize = 233;
+    while xt < 239 {
+        grad_out[xt] = prewitt_scalar(
+            prev[xt - 1], prev[xt], prev[xt + 1],
+            curr[xt - 1], curr[xt + 1],
+            next[xt - 1], next[xt], next[xt + 1],
+        );
+        xt += 1;
+    }
+
+    // Right border x = 239 (replicated x+1 -> 239)
+    grad_out[239] = prewitt_scalar(
+        prev[238], prev[239], prev[239],
+        curr[238], curr[239],
+        next[238], next[239], next[239],
+    );
+}
+
+/// One row of fused Prewitt gradient magnitude + GMS similarity using AVX2 `f32x8` (`0 ULP`).
+#[inline(never)]
+pub fn gmsd_row_opt(
+    r_prev: &[f32],
+    r_curr: &[f32],
+    r_next: &[f32],
+    c_prev: &[f32],
+    c_curr: &[f32],
+    c_next: &[f32],
+    gms_out: &mut [f32],
+    gms_off: usize,
+)
+    requires {
+        (240 ≤ length r_prev.now)
+        × (240 ≤ length r_curr.now)
+        × (240 ≤ length r_next.now)
+        × (240 ≤ length c_prev.now)
+        × (240 ≤ length c_curr.now)
+        × (240 ≤ length c_next.now)
+        × (gms_off + 240 ≤ length gms_out.old)
+    }
+    ensures { length gms_out.new ≡ length gms_out.old }
+{
+    let mut gr_row: [f32; 240] = [0.0; 240];
+    let mut gc_row: [f32; 240] = [0.0; 240];
+    prewitt_row_opt(r_prev, r_curr, r_next, &mut gr_row);
+    prewitt_row_opt(c_prev, c_curr, c_next, &mut gc_row);
+
+    let two = f32x8::splat(2.0);
+    let t_v = f32x8::splat(GMSD_T);
+    let mut x: usize = 0;
+    while x < GBA_W {
+        let gr_v = load_f32x8(&gr_row, x);
+        let gc_v = load_f32x8(&gc_row, x);
+        let gms_v = gms_step_f32x8(gr_v, gc_v, two, t_v);
+        store_f32x8(gms_out, gms_off + x, gms_v);
+        x += 8;
+    }
+}
+
+/// Streaming 3-row `gmsd`: eliminates 4 of 5 heap allocations (`ref_luma`, `cand_luma`, `gr`, `gc`),
+/// keeping only the single caller-provided `gms` buffer (`0 ULP` bit-exact vs `gmsd_base`).
+#[inline(never)]
+pub fn gmsd_opt(ref_fb: &[u32], cand_fb: &[u32], gms: &mut [f32]) -> f32
+    requires {
+        (38400 ≤ length ref_fb.now)
+        × (38400 ≤ length cand_fb.now)
+        × (38400 ≤ length gms.old)
+    }
+    ensures { length gms.new ≡ length gms.old }
+{
+    let mut r0: [f32; 240] = [0.0; 240];
+    let mut r1: [f32; 240] = [0.0; 240];
+    let mut r2: [f32; 240] = [0.0; 240];
+    let mut c0: [f32; 240] = [0.0; 240];
+    let mut c1: [f32; 240] = [0.0; 240];
+    let mut c2: [f32; 240] = [0.0; 240];
+
+    // Prime rows 0 and 1
+    luma_row_opt(ref_fb, 0, &mut r0);
+    luma_row_opt(cand_fb, 0, &mut c0);
+    luma_row_opt(ref_fb, GBA_W, &mut r1);
+    luma_row_opt(cand_fb, GBA_W, &mut c1);
+
+    // Row 0 (top boundary replicated: prev = r0, curr = r0, next = r1)
+    gmsd_row_opt(&r0, &r0, &r1, &c0, &c0, &c1, gms, 0);
+
+    // Interior rows y = 1..159 using 3-slot zero-copy ring
+    let mut y: usize = 1;
+    while y < 159 {
+        let next_off = (y + 1) * GBA_W;
+        let slot = y % 3;
+        if slot == 1 {
+            // prev = r0, curr = r1, next = r2
+            luma_row_opt(ref_fb, next_off, &mut r2);
+            luma_row_opt(cand_fb, next_off, &mut c2);
+            gmsd_row_opt(&r0, &r1, &r2, &c0, &c1, &c2, gms, y * GBA_W);
+        } else if slot == 2 {
+            // prev = r1, curr = r2, next = r0
+            luma_row_opt(ref_fb, next_off, &mut r0);
+            luma_row_opt(cand_fb, next_off, &mut c0);
+            gmsd_row_opt(&r1, &r2, &r0, &c1, &c2, &c0, gms, y * GBA_W);
+        } else {
+            // prev = r2, curr = r0, next = r1
+            luma_row_opt(ref_fb, next_off, &mut r1);
+            luma_row_opt(cand_fb, next_off, &mut c1);
+            gmsd_row_opt(&r2, &r0, &r1, &c2, &c0, &c1, gms, y * GBA_W);
+        }
+        y += 1;
+    }
+
+    // Bottom row y = 159 (159 % 3 == 0: prev = r2, curr = r0, next = r0)
+    gmsd_row_opt(&r2, &r0, &r0, &c2, &c0, &c0, gms, 159 * GBA_W);
+
+    let n: f32 = 38400.0;
+    let mut mean: f32 = 0.0;
+    let mut i: usize = 0;
+    while i < GBA_PIXELS {
+        mean = add32(mean, gms[i]);
+        i += 1;
+    }
+    mean = div32(mean, n);
+
+    let mut var: f32 = 0.0;
+    let mut j: usize = 0;
+    while j < GBA_PIXELS {
+        let d = sub32(gms[j], mean);
+        var = add32(var, mul32(d, d));
+        j += 1;
+    }
+    sqrt32(div32(var, n))
+}
+
+// ============================================================================
+// Audio kernels (single-pass AVX2 power spectrum + sparse mel + fused RMS/win)
+// ============================================================================
+
+/// Single-pass AVX2 `power_spec_f64x4` + sparse mel filterbank dot product (`0 ULP`).
+/// Replaces 40x513=20,520 dense iterations & repeated `norm_sqr()` with ~250 power bins
+/// and ~479 non-zero multiply-adds.
+#[inline(never)]
+pub fn mel_energies_opt(
+    fft_re: &[f64],
+    fft_im: &[f64],
+    n_power_bins: usize,
+    band_k_start: &[u32],
+    band_w_off: &[u32],
+    band_len: &[u32],
+    sparse_w: &[f64],
+    out_energies: &mut [f64],
+)
+    requires {
+        (n_power_bins ≤ 513)
+        × (513 ≤ length fft_re.now)
+        × (513 ≤ length fft_im.now)
+        × (40 ≤ length band_k_start.now)
+        × (40 ≤ length band_w_off.now)
+        × (40 ≤ length band_len.now)
+        × (40 ≤ length out_energies.old)
+        × ((m : ℕ) → m < 40 →
+            get_or band_k_start.now m 0 + get_or band_len.now m 0 ≤ n_power_bins)
+        × ((m : ℕ) → m < 40 →
+            get_or band_w_off.now m 0 + get_or band_len.now m 0 ≤ length sparse_w.now)
+    }
+    ensures { length out_energies.new ≡ length out_energies.old }
+{
+    let mut power: [f64; 516] = [0.0; 516];
+    let mut kv: usize = 0;
+    while kv + 4 <= n_power_bins {
+        let re_v = load_f64x4(fft_re, kv);
+        let im_v = load_f64x4(fft_im, kv);
+        let p_v = power_spec_f64x4(re_v, im_v);
+        store_f64x4(&mut power, kv, p_v);
+        kv += 4;
+    }
+    let mut ks: usize = kv;
+    while ks < n_power_bins {
+        let re = fft_re[ks];
+        let im = fft_im[ks];
+        power[ks] = add64(mul64(re, re), mul64(im, im));
+        ks += 1;
+    }
+
+    let mut m: usize = 0;
+    while m < LOGMEL_N_MEL {
+        let k_start = band_k_start[m] as usize;
+        let w_off = band_w_off[m] as usize;
+        let len = band_len[m] as usize;
+        let mut e: f64 = 0.0;
+        let mut j: usize = 0;
+        while j < len {
+            e = add64(e, mul64(sparse_w[w_off + j], power[k_start + j]));
+            j += 1;
+        }
+        out_energies[m] = e;
+        m += 1;
+    }
+}
+
+/// Zero-allocation fused stereo-left `i16 -> f64` RMS + 4-wide AVX2 Hann windowing (`0 ULP`).
+#[inline(never)]
+pub fn stereo_left_rms_window_opt(
+    stereo_i16: &[i16],
+    window: &[f64],
+    start_sample: usize,
+    out_re: &mut [f64],
+) -> f64
+    requires {
+        (start_sample ≤ 100_000_000)
+        × (2 * (start_sample + 1023) < length stereo_i16.now)
+        × (1024 ≤ length window.now)
+        × (1024 ≤ length out_re.old)
+    }
+    ensures { length out_re.new ≡ length out_re.old }
+{
+    let mut sum_sq: f64 = 0.0;
+    let mut i: usize = 0;
+    while i < LOGMEL_FFT_SIZE {
+        let base = 2 * (start_sample + i);
+        let s0 = stereo_i16[base] as f64;
+        let s1 = stereo_i16[base + 2] as f64;
+        let s2 = stereo_i16[base + 4] as f64;
+        let s3 = stereo_i16[base + 6] as f64;
+        sum_sq = add64(sum_sq, mul64(s0, s0));
+        sum_sq = add64(sum_sq, mul64(s1, s1));
+        sum_sq = add64(sum_sq, mul64(s2, s2));
+        sum_sq = add64(sum_sq, mul64(s3, s3));
+        let sv = f64x4::from_array([s0, s1, s2, s3]);
+        let wv = load_f64x4(window, i);
+        let out_v = win_mul_f64x4(sv, wv);
+        store_f64x4(out_re, i, out_v);
+        i += 4;
+    }
+    sqrt64_total(div64(sum_sq, 1024.0))
+}
+
+/// Exact 40-bin CMN L1 distance (`0 ULP` bit-exact vs `l1_diff_base`).
+#[inline(never)]
+pub fn l1_diff_opt(a: &[f64], b: &[f64]) -> f64
+    requires {
+        (40 ≤ length a.now)
+        × (40 ≤ length b.now)
+    }
+{
+    let mut sa: f64 = 0.0;
+    let mut sb: f64 = 0.0;
+    let mut i: usize = 0;
+    while i < LOGMEL_N_MEL {
+        sa = add64(sa, a[i]);
+        sb = add64(sb, b[i]);
+        i += 1;
+    }
+    let a_mean = div64(sa, 40.0);
+    let b_mean = div64(sb, 40.0);
+    let mean_delta = sub64(a_mean, b_mean);
+    let mut s: f64 = 0.0;
+    let mut j: usize = 0;
+    while j < LOGMEL_N_MEL {
+        s = add64(s, sub64(sub64(a[j], b[j]), mean_delta).abs());
+        j += 1;
+    }
+    s
+}
+
+/// Exhaustively checks all 32 entries of `LUMA_R`, `LUMA_G`, `LUMA_B` against `pixel_luma_base`.
+pub fn verify_luma_luts() -> bool {
+    let mut c: u32 = 0;
+    while c < 32 {
+        let px_r = c << 3;
+        let px_g = c << 11;
+        let px_b = c << 19;
+        if pixel_luma_lut(px_r).to_bits() != gba_eval_base::pixel_luma_base(px_r).to_bits() {
+            return false;
+        }
+        if pixel_luma_lut(px_g).to_bits() != gba_eval_base::pixel_luma_base(px_g).to_bits() {
+            return false;
+        }
+        if pixel_luma_lut(px_b).to_bits() != gba_eval_base::pixel_luma_base(px_b).to_bits() {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+#[test]
+fn test_gba_eval_opt_kernels()
+    panics_only_if { ⊤ }
+{
+    let re = [1.0_f64; 513];
+    let im = [2.0_f64; 513];
+    let mut band_k_start = [0u32; 40];
+    let mut band_w_off = [0u32; 40];
+    let mut band_len = [0u32; 40];
+    band_k_start[0] = 2;
+    band_w_off[0] = 0;
+    band_len[0] = 2;
+    let sparse_w = [0.5_f64, 1.0_f64];
+    let mut out = [0.0_f64; 40];
+    mel_energies_opt(&re, &im, 4, &band_k_start, &band_w_off, &band_len, &sparse_w, &mut out);
+    assert!(out[0] == 7.5_f64);
+    assert!(out[1] == 0.0_f64);
+
+    let a = [2.0_f64; 40];
+    let b = [5.0_f64; 40];
+    assert!(l1_diff_opt(&a, &b) == 0.0_f64);
+    assert!(verify_luma_luts());
+}

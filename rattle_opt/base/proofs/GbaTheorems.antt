@@ -1,0 +1,104 @@
+-- SPDX-License-Identifier: MIT
+-- Exact mathematical theorems supporting gba-eval lockstep optimizations (0 axioms).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.gba_eval_base.specs use
+    cmn_diff_q, dot_q, dot_span_q, expand5_nat, gms_den_q, gms_num_q, ssim_l_den_q, ssim_l_num_q
+from RattleFloats.Solve.Rat use alike, atom, ring
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- 1. 5-to-8 canonical expansion maps [0, 31] into [0, 255] with exact endpoints 0 -> 0 and 31 -> 255.
+pub expand5_bounds : (c5 : ℕ) → c5 < 32 → expand5_nat c5 ≤ 255
+expand5_bounds c5 lt = omega
+
+pub expand5_zero : expand5_nat 0 ≡ 0
+expand5_zero = refl
+
+pub expand5_max : expand5_nat 31 ≡ 255
+expand5_max = refl
+
+-- Helper rational zero identities proved by ring solver.
+pub rat_add_zero_mul : (acc x : ℚ) → acc +ℚ 𝟘 *ℚ x ≡ acc
+rat_add_zero_mul acc x = ring (reify atom) unfold alike in tt
+
+-- 2. Sparse mel filterbank equivalence over ℚ:
+--    (a) Zero prefix: if w(k) = 0 for all k < lo, then dot_q w p lo = 0.
+pub dot_q_zero_prefix :
+    (w p : ℕ → ℚ) (lo : ℕ)
+    → ((k : ℕ) → k < lo → w k ≡ 𝟘)
+    → dot_q w p lo ≡ 𝟘
+dot_q_zero_prefix _ _ zero _ = refl
+dot_q_zero_prefix w p (suc n) hzero =
+    let ih : dot_q w p n ≡ 𝟘 = dot_q_zero_prefix w p n (λ k lt. hzero k omega) in
+    let hw : w n ≡ 𝟘 = hzero n omega in
+    ap (λ x. x +ℚ w n *ℚ p n) ih
+    ∙ ap (λ x. 𝟘 +ℚ x *ℚ p n) hw
+    ∙ rat_add_zero_mul 𝟘 (p n)
+
+--    (b) Accumulating across [lo, lo + len) matches dot_span_q when prefix is zero.
+pub dot_q_prefix_span :
+    (w p : ℕ → ℚ) (lo len : ℕ)
+    → ((k : ℕ) → k < lo → w k ≡ 𝟘)
+    → dot_q w p (lo + len) ≡ dot_span_q w p lo len
+dot_q_prefix_span w p lo zero hzero =
+    let e : lo + 0 ≡ lo = omega in
+    ap (dot_q w p) e ∙ dot_q_zero_prefix w p lo hzero
+dot_q_prefix_span w p lo (suc len) hzero =
+    let e : lo + suc len ≡ suc (lo + len) = omega in
+    ap (dot_q w p) e
+    ∙ ap (λ x. x +ℚ w (lo + len) *ℚ p (lo + len)) (dot_q_prefix_span w p lo len hzero)
+
+--    (c) Zero suffix: if w(k) = 0 for all k >= hi, adding suffix terms leaves dot_q unchanged.
+pub dot_q_zero_suffix :
+    (w p : ℕ → ℚ) (hi extra : ℕ)
+    → ((k : ℕ) → hi ≤ k → w k ≡ 𝟘)
+    → dot_q w p (hi + extra) ≡ dot_q w p hi
+dot_q_zero_suffix w p hi zero _ =
+    let e : hi + 0 ≡ hi = omega in
+    ap (dot_q w p) e
+dot_q_zero_suffix w p hi (suc extra) hzero =
+    let e : hi + suc extra ≡ suc (hi + extra) = omega in
+    let hw : w (hi + extra) ≡ 𝟘 = hzero (hi + extra) omega in
+    ap (dot_q w p) e
+    ∙ ap (λ x. dot_q w p (hi + extra) +ℚ x *ℚ p (hi + extra)) hw
+    ∙ rat_add_zero_mul (dot_q w p (hi + extra)) (p (hi + extra))
+    ∙ dot_q_zero_suffix w p hi extra hzero
+
+--    (d) Complete sparse-equals-dense mel filterbank theorem:
+--        For any total bin count n = (lo + len) + tail where w vanishes outside [lo, lo + len),
+--        the dense filterbank dot product dot_q w p ((lo + len) + tail) equals dot_span_q w p lo len.
+pub sparse_mel_dot_equiv_q :
+    (w p : ℕ → ℚ) (lo len tail : ℕ)
+    → ((k : ℕ) → k < lo → w k ≡ 𝟘)
+    → ((k : ℕ) → lo + len ≤ k → w k ≡ 𝟘)
+    → dot_q w p ((lo + len) + tail) ≡ dot_span_q w p lo len
+sparse_mel_dot_equiv_q w p lo len tail hpre hsuf =
+    dot_q_zero_suffix w p (lo + len) tail hsuf
+    ∙ dot_q_prefix_span w p lo len hpre
+
+-- 3. SSIM luminance symmetry and identity on equal inputs over ℚ.
+pub ssim_l_num_sym : (a b c1 : ℚ) → ssim_l_num_q a b c1 ≡ ssim_l_num_q b a c1
+ssim_l_num_sym a b c1 = ring (reify atom) unfold alike in tt
+
+pub ssim_l_den_sym : (a b c1 : ℚ) → ssim_l_den_q a b c1 ≡ ssim_l_den_q b a c1
+ssim_l_den_sym a b c1 = ring (reify atom) unfold alike in tt
+
+pub ssim_l_equal_inputs : (a c1 : ℚ) → ssim_l_num_q a a c1 ≡ ssim_l_den_q a a c1
+ssim_l_equal_inputs a c1 = ring (reify atom) unfold alike in tt
+
+-- 4. GMS symmetry and identity on equal gradients over ℚ.
+pub gms_num_sym : (a b t : ℚ) → gms_num_q a b t ≡ gms_num_q b a t
+gms_num_sym a b t = ring (reify atom) unfold alike in tt
+
+pub gms_den_sym : (a b t : ℚ) → gms_den_q a b t ≡ gms_den_q b a t
+gms_den_sym a b t = ring (reify atom) unfold alike in tt
+
+pub gms_equal_inputs : (a t : ℚ) → gms_num_q a a t ≡ gms_den_q a a t
+gms_equal_inputs a t = ring (reify atom) unfold alike in tt
+
+-- 5. CMN gain invariance over ℚ: shifting vector a by constant delta cancels exactly.
+pub cmn_gain_invariance :
+    (a b ma mb delta : ℚ)
+    → cmn_diff_q (a +ℚ delta) b (ma +ℚ delta) mb ≡ cmn_diff_q a b ma mb
+cmn_gain_invariance a b ma mb delta = ring (reify atom) unfold alike in tt

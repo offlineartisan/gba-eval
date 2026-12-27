@@ -1,0 +1,90 @@
+-- SPDX-License-Identifier: MIT
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use length, ◌≡◌
+from Rattle.gba_eval_base.crate.given use
+    framebuffer_to_luma_base-given, gmsd_base-given, gradient_magnitude_base-given,
+    l1_diff_base-given, luma_mae_base-given, mel_energies_base-given, ssim_floored_base-given,
+    stereo_left_rms_window_base-given
+
+abbrev pub framebuffer_to_luma_base {𝓁} : framebuffer_to_luma_base-given {𝓁, _}
+framebuffer_to_luma_base = record {
+    loop-i = λ now.
+        (now.i ≤ 38400)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-i-measure = λ now. 38400 - now.i;
+}
+
+abbrev pub ssim_floored_base {𝓁} : ssim_floored_base-given {𝓁, _}
+ssim_floored_base = record {
+    loop-y = λ now. now.y ≤ 160;
+    loop-y-measure = λ now. 160 - now.y;
+    loop-x = λ now. now.x ≤ 240;
+    loop-x-measure = λ now. 240 - now.x;
+    loop-dy = λ now. now.dy ≤ 10;
+    loop-dy-measure = λ now. 10 - now.dy;
+    loop-dx = λ now. now.dx ≤ 10;
+    loop-dx-measure = λ now. 10 - now.dx;
+}
+
+abbrev pub luma_mae_base {𝓁} : luma_mae_base-given {𝓁, _}
+luma_mae_base = record {
+    loop-i = λ now. now.i ≤ 38400;
+    loop-i-measure = λ now. 38400 - now.i;
+}
+
+abbrev pub gradient_magnitude_base {𝓁} : gradient_magnitude_base-given {𝓁, _}
+gradient_magnitude_base = record {
+    loop-y = λ now.
+        (now.y ≤ 160)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-y-measure = λ now. 160 - now.y;
+    loop-x = λ now.
+        (now.x ≤ 240)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-measure = λ now. 240 - now.x;
+}
+
+abbrev pub gmsd_base {𝓁} : gmsd_base-given {𝓁, _}
+gmsd_base = record {
+    loop-i = λ now.
+        (now.i ≤ 38400)
+        × (length now.gms.old ≡ length now.args.gms.old);
+    loop-i-measure = λ now. 38400 - now.i;
+    loop-j = λ now. now.j ≤ 38400;
+    loop-j-measure = λ now. 38400 - now.j;
+}
+
+abbrev pub mel_energies_base {𝓁} : mel_energies_base-given {𝓁, _}
+mel_energies_base = record {
+    loop-m = λ now.
+        (now.m ≤ 40)
+        × (length now.out_energies.old ≡ length now.args.out_energies.old);
+    loop-m-measure = λ now. 40 - now.m;
+    loop-k = λ now. now.k ≤ 513;
+    loop-k-measure = λ now. 513 - now.k;
+}
+
+abbrev pub stereo_left_rms_window_base {𝓁} : stereo_left_rms_window_base-given {𝓁, _}
+stereo_left_rms_window_base = record {
+    loop-i0 = λ now.
+        (now.i0 ≤ 1024)
+        × (length now.left_scratch.old ≡ length now.args.left_scratch.old);
+    loop-i0-measure = λ now. 1024 - now.i0;
+    loop-i1 = λ now. now.i1 ≤ 1024;
+    loop-i1-measure = λ now. 1024 - now.i1;
+    loop-i2 = λ now.
+        (now.i2 ≤ 1024)
+        × (length now.out_re.old ≡ length now.args.out_re.old);
+    loop-i2-measure = λ now. 1024 - now.i2;
+}
+
+abbrev pub l1_diff_base {𝓁} : l1_diff_base-given {𝓁, _}
+l1_diff_base = record {
+    loop-i = λ now. now.i ≤ 40;
+    loop-i-measure = λ now. 40 - now.i;
+    loop-j = λ now. now.j ≤ 40;
+    loop-j-measure = λ now. 40 - now.j;
+}

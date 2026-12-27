@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+rattle_library(
+    name = "gba_eval_bridge",
+    deps = [
+        "//base:gba_eval_base",
+        "//opt:gba_eval_opt",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_exports(
+    name = "exports",
+    crate = ":gba_eval_bridge",
+)
+
+cc_binary(
+    name = "image",
+    linkshared = True,
+    linkopts = ["-fuse-ld=bfd"],
+    tags = ["manual"],
+    deps = [":exports"],
+)
+
+rattle_join(
+    name = "libgba_eval_rattle.so",
+    crate = ":gba_eval_bridge",
+    image = ":image",
+    o3 = True,
+    whole_program = True,
+)
